@@ -197,7 +197,7 @@ export async function handleSendMessage(req, res) {
   }
 }
 
-// Fetch message history for a specific chat (Paginated with Attachments)
+// Fetch latest message history for a specific chat (Paginated with Attachments)
 export async function handleGetMessages(req, res, chatId) {
   const userId = req.user?.userId;
   const parsedUrl = new URL(
@@ -231,25 +231,28 @@ export async function handleGetMessages(req, res, chatId) {
       return;
     }
 
-    // 2. Fetch Messages with Sender Details
+    // 2. Fetch the newest `limit` messages first, then order chronologically (ASC)
     const messageSql = `
-      SELECT 
-        m.MESSAGE_ID,
-        m.CHAT_ID,
-        m.SENDER_ID,
-        u.USERNAME AS SENDER_USERNAME,
-        u.FULL_NAME AS SENDER_FULL_NAME,
-        u.PROFILE_PICTURE AS SENDER_PROFILE_PICTURE,
-        m.MESSAGE_TEXT,
-        m.MESSAGE_TYPE,
-        m.REPLY_TO,
-        m.IS_EDITED,
-        m.SENT_AT
-      FROM MESSAGE m
-      JOIN USERS u ON m.SENDER_ID = u.USER_ID
-      WHERE m.CHAT_ID = :chatId AND m.DELETED_FOR_ALL = 'N'
-      ORDER BY m.SENT_AT ASC
-      OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY
+      SELECT * FROM (
+        SELECT 
+          m.MESSAGE_ID,
+          m.CHAT_ID,
+          m.SENDER_ID,
+          u.USERNAME AS SENDER_USERNAME,
+          u.FULL_NAME AS SENDER_FULL_NAME,
+          u.PROFILE_PICTURE AS SENDER_PROFILE_PICTURE,
+          m.MESSAGE_TEXT,
+          m.MESSAGE_TYPE,
+          m.REPLY_TO,
+          m.IS_EDITED,
+          m.SENT_AT
+        FROM MESSAGE m
+        JOIN USERS u ON m.SENDER_ID = u.USER_ID
+        WHERE m.CHAT_ID = :chatId AND m.DELETED_FOR_ALL = 'N'
+        ORDER BY m.SENT_AT DESC, m.MESSAGE_ID DESC
+        OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY
+      )
+      ORDER BY SENT_AT ASC, MESSAGE_ID ASC
     `;
 
     const messageResult = await connection.execute(
