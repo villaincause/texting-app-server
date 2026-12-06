@@ -105,55 +105,105 @@ export async function handleGetUserChats(req, res) {
   try {
     connection = await getConnection();
 
-    const sql = `
+    // Primary query using verified CHAT, CHAT_MEMBER, USERS, and latest MESSAGE
+    const primarySql = `
       SELECT 
         c.CHAT_ID,
         c.CHAT_TYPE,
         c.TITLE,
         c.CREATED_AT,
-        m.MESSAGE_ID AS LAST_MESSAGE_ID,
-        m.MESSAGE_TEXT AS LAST_MESSAGE_TEXT,
-        m.MESSAGE_TYPE AS LAST_MESSAGE_TYPE,
-        m.SENT_AT AS LAST_MESSAGE_SENT_AT,
-        m.SENDER_ID AS LAST_MESSAGE_SENDER_ID,
+        lm.MESSAGE_ID AS LAST_MESSAGE_ID,
+        lm.MESSAGE_TEXT AS LAST_MESSAGE_TEXT,
+        lm.MESSAGE_TYPE AS LAST_MESSAGE_TYPE,
+        lm.SENT_AT AS LAST_MESSAGE_SENT_AT,
+        lm.SENDER_ID AS LAST_MESSAGE_SENDER_ID,
         u.USER_ID AS OTHER_USER_ID,
         u.USERNAME AS OTHER_USERNAME,
         u.FULL_NAME AS OTHER_FULL_NAME,
         u.PROFILE_PICTURE AS OTHER_PROFILE_PICTURE,
         u.IS_ONLINE AS OTHER_IS_ONLINE,
-        u.LAST_SEEN AS OTHER_LAST_SEEN,
-        CASE 
-          WHEN c.CHAT_TYPE = 'GROUP' THEN COALESCE(c.TITLE, 'Group Chat')
-          ELSE COALESCE(cnt.SAVED_NAME, u.FULL_NAME, u.USERNAME, 'Unknown User')
-        END AS CHAT_NAME
+        u.LAST_SEEN AS OTHER_LAST_SEEN
       FROM CHAT c
       JOIN CHAT_MEMBER cm ON c.CHAT_ID = cm.CHAT_ID
-      LEFT JOIN MESSAGE m ON c.LAST_MESSAGE_ID = m.MESSAGE_ID
-      LEFT JOIN CHAT_MEMBER cm2 ON c.CHAT_ID = cm2.CHAT_ID AND cm2.USER_ID != :userId AND c.CHAT_TYPE = 'DIRECT'
+      LEFT JOIN (
+        SELECT 
+          CHAT_ID,
+          MESSAGE_ID,
+          MESSAGE_TEXT,
+          MESSAGE_TYPE,
+          SENT_AT,
+          SENDER_ID,
+          ROW_NUMBER() OVER (PARTITION BY CHAT_ID ORDER BY SENT_AT DESC, MESSAGE_ID DESC) AS RN
+        FROM MESSAGE
+      ) lm ON lm.CHAT_ID = c.CHAT_ID AND lm.RN = 1
+      LEFT JOIN CHAT_MEMBER cm2 
+        ON c.CHAT_ID = cm2.CHAT_ID 
+        AND cm2.USER_ID != :userId 
+        AND c.CHAT_TYPE = 'DIRECT'
       LEFT JOIN USERS u ON cm2.USER_ID = u.USER_ID
-      LEFT JOIN CONTACTS cnt ON cnt.USER_ID = :userId AND cnt.CONTACT_USER_ID = u.USER_ID
       WHERE cm.USER_ID = :userId
-      ORDER BY NVL(m.SENT_AT, c.CREATED_AT) DESC
+      ORDER BY NVL(lm.SENT_AT, c.CREATED_AT) DESC
     `;
 
     const result = await connection.execute(
-      sql,
+      primarySql,
       { userId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+      {
+        outFormat: oracledb.OUT_FORMAT_OBJECT,
+        fetchInfo: {
+          LAST_MESSAGE_TEXT: { type: oracledb.STRING }
+        }
+      }
     );
 
-    // Map formatted rows so client frontends get intuitive camelCase & upper-case properties
-    const formattedChats = (result.rows || []).map((row) => {
-      const isGroup = row.CHAT_TYPE === 'GROUP';
-      const resolvedName =
-        row.CHAT_NAME ||
-        row.TITLE ||
-        row.OTHER_FULL_NAME ||
-        row.OTHER_USERNAME ||
-        (isGroup ? 'Group Chat' : 'Unknown');
+    // Optional saved contact names lookup (isolated so schema differences never break chat list)
+    const savedNamesByContactId = new Map();
+    try {
+      const contactsResult = await connection.execute(
+        `SELECT CONTACT_USER_ID, SAVED_NAME FROM CONTACTS WHERE USER_ID = :userId`,
+        { userId },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT }
+      );
+      for (const cRow of contactsResult.rows || []) {
+        if (cRow.CONTACT_USER_ID != null && cRow.SAVED_NAME) {
+          savedNamesByContactId.set(String(cRow.CONTACT_USER_ID), cRow.SAVED_NAME);
+        }
+      }
+    } catch {
+      // Ignore if CONTACTS table/columns differ; fall back to FULL_NAME / USERNAME
+    }
 
-      return {
+    // Deduplicate by CHAT_ID in case a direct chat has duplicate member rows
+    const seenChatIds = new Set();
+    const formattedChats = [];
+
+    for (const row of result.rows || []) {
+      const chatKey = String(row.CHAT_ID);
+      if (seenChatIds.has(chatKey)) continue;
+      seenChatIds.add(chatKey);
+
+      const isGroup = row.CHAT_TYPE === 'GROUP';
+      const savedContactName =
+        !isGroup && row.OTHER_USER_ID != null
+          ? savedNamesByContactId.get(String(row.OTHER_USER_ID))
+          : null;
+
+      const resolvedName = isGroup
+        ? row.TITLE || 'Group Chat'
+        : savedContactName ||
+          row.OTHER_FULL_NAME ||
+          row.OTHER_USERNAME ||
+          row.TITLE ||
+          'Unknown User';
+
+      const isOtherOnline =
+        row.OTHER_IS_ONLINE === 'Y' ||
+        row.OTHER_IS_ONLINE === 1 ||
+        row.OTHER_IS_ONLINE === true;
+
+      formattedChats.push({
         ...row,
+        CHAT_NAME: resolvedName,
         chatId: row.CHAT_ID,
         chatType: row.CHAT_TYPE,
         isGroup,
@@ -169,19 +219,19 @@ export async function handleGetUserChats(req, res) {
               username: row.OTHER_USERNAME,
               fullName: row.OTHER_FULL_NAME,
               profilePicture: row.OTHER_PROFILE_PICTURE || null,
-              isOnline: Boolean(row.OTHER_IS_ONLINE),
+              isOnline: isOtherOnline,
               lastSeen: row.OTHER_LAST_SEEN
             }
           : null
-      };
-    });
+      });
+    }
 
     if (!res.headersSent) {
       res.writeHead(200);
       return res.end(JSON.stringify({ chats: formattedChats }));
     }
   } catch (err) {
-    console.error('Fetch Chats Error:', err);
+    console.error('Fetch Chats Error:', err?.errorNum || '', err?.message || err);
     if (!res.headersSent) {
       res.writeHead(500);
       return res.end(JSON.stringify({ error: 'Failed to fetch user chats' }));
