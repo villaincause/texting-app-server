@@ -1,5 +1,6 @@
 import oracledb from 'oracledb';
 import { getConnection } from '../config/database.js';
+import { createAndSendNotification } from '../services/notification.service.js';
 import { getIO } from '../socket/socket.js';
 
 // Helper function to check user role in a chat
@@ -11,6 +12,29 @@ async function getUserRole(connection, chatId, userId) {
     { outFormat: oracledb.OUT_FORMAT_OBJECT }
   );
   return result.rows.length > 0 ? result.rows[0].ROLE : null;
+}
+
+// Fetch group name and other member IDs for group notifications
+async function getGroupNotificationTargets(connection, chatId, senderId) {
+  const [chatRes, membersRes] = await Promise.all([
+    connection.execute(
+      `SELECT * FROM CHAT WHERE CHAT_ID = :chatId`,
+      { chatId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+    ),
+    connection.execute(
+      `SELECT USER_ID FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID != :senderId`,
+      { chatId, senderId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+    ),
+  ]);
+
+  const chatRow = chatRes.rows[0] || {};
+  const groupName =
+    chatRow.CHAT_NAME || chatRow.NAME || chatRow.TITLE || 'Group Chat';
+  const memberIds = membersRes.rows.map((row) => row.USER_ID);
+
+  return { groupName, memberIds };
 }
 
 // Safely fit any MIME type within Oracle VARCHAR2(50/150) limits
@@ -278,6 +302,12 @@ export async function handleCreateNotice(req, res, chatId) {
       attachments: attachments || [],
     });
 
+    const { groupName, memberIds } = await getGroupNotificationTargets(
+      connection,
+      chatId,
+      userId
+    );
+
     await connection.commit();
 
     // Broadcast live message & pinned banner refresh
@@ -293,6 +323,37 @@ export async function handleCreateNotice(req, res, chatId) {
     } catch (socketErr) {
       console.warn('Notice socket broadcast warning:', socketErr.message);
     }
+
+    // Send in-app + push notifications to all other group members
+    const senderName =
+      messagePayload.SENDER_FULL_NAME ||
+      messagePayload.SENDER_USERNAME ||
+      'Admin';
+    const previewBody = content.trim()
+      ? `📢 Notice: ${title.trim()} — ${content.trim().slice(0, 120)}`
+      : `📢 Notice: ${title.trim()}`;
+
+    const notifResults = await Promise.allSettled(
+      memberIds.map((memberId) =>
+        createAndSendNotification(null, null, {
+          userId: memberId,
+          type: 'NOTICE',
+          title: `${senderName} • ${groupName}`,
+          body: previewBody,
+          chatId: Number(chatId),
+          assignmentId: null,
+        })
+      )
+    );
+
+    notifResults.forEach((r, idx) => {
+      if (r.status === 'rejected') {
+        console.error(
+          `[Notice Notification Error] memberId=${memberIds[idx]}:`,
+          r.reason
+        );
+      }
+    });
 
     res.writeHead(201, { 'Content-Type': 'application/json' });
     return res.end(
@@ -484,6 +545,12 @@ export async function handleCreateAssignment(req, res, chatId) {
       attachments: attachments || [],
     });
 
+    const { groupName, memberIds } = await getGroupNotificationTargets(
+      connection,
+      chatId,
+      userId
+    );
+
     await connection.commit();
 
     // Broadcast live message & pinned banner refresh
@@ -499,6 +566,37 @@ export async function handleCreateAssignment(req, res, chatId) {
     } catch (socketErr) {
       console.warn('Assignment socket broadcast warning:', socketErr.message);
     }
+
+    // Send in-app + push notifications to all other group members
+    const senderName =
+      messagePayload.SENDER_FULL_NAME ||
+      messagePayload.SENDER_USERNAME ||
+      'Admin';
+    const previewBody = formattedDue
+      ? `📝 Assignment: ${title.trim()} (Due: ${formattedDue})`
+      : `📝 Assignment: ${title.trim()}`;
+
+    const notifResults = await Promise.allSettled(
+      memberIds.map((memberId) =>
+        createAndSendNotification(null, null, {
+          userId: memberId,
+          type: 'ASSIGNMENT',
+          title: `${senderName} • ${groupName}`,
+          body: previewBody,
+          chatId: Number(chatId),
+          assignmentId: Number(assignmentId),
+        })
+      )
+    );
+
+    notifResults.forEach((r, idx) => {
+      if (r.status === 'rejected') {
+        console.error(
+          `[Assignment Notification Error] memberId=${memberIds[idx]}:`,
+          r.reason
+        );
+      }
+    });
 
     res.writeHead(201, { 'Content-Type': 'application/json' });
     return res.end(

@@ -1,8 +1,9 @@
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
-import { getIO } from "../socket/socket.js";
+import { createAndSendNotification } from "../services/notification.service.js";
+import { getIO, getUserSockets } from "../socket/socket.js";
 
-// Send a new message & update CHAT.LAST_MESSAGE_ID + Emit Socket Event
+// Send a new message & update CHAT.LAST_MESSAGE_ID + Emit Socket Event & Notification
 export async function handleSendMessage(req, res) {
   const senderId = req.user?.userId;
   const {
@@ -21,7 +22,6 @@ export async function handleSendMessage(req, res) {
     return;
   }
 
-  // Ensure message contains either text or at least one attachment
   if (!messageText && (!attachments || attachments.length === 0)) {
     if (!res.headersSent) {
       res.writeHead(400);
@@ -58,7 +58,7 @@ export async function handleSendMessage(req, res) {
       return;
     }
 
-    // Fetch Sender Info for the broadcast payload
+    // Fetch Sender Info
     const senderSql = `
       SELECT USERNAME, FULL_NAME, PROFILE_PICTURE 
       FROM USERS WHERE USER_ID = :senderId
@@ -127,19 +127,17 @@ export async function handleSendMessage(req, res) {
     }
 
     // 4. Update LAST_MESSAGE_ID in CHAT table
-    const updateChatSql = `
-      UPDATE CHAT 
-      SET LAST_MESSAGE_ID = :newMessageId 
-      WHERE CHAT_ID = :chatId
-    `;
-    await connection.execute(updateChatSql, { newMessageId, chatId });
+    await connection.execute(
+      `UPDATE CHAT SET LAST_MESSAGE_ID = :newMessageId WHERE CHAT_ID = :chatId`,
+      { newMessageId, chatId },
+    );
 
     // 5. Create Initial SENT status entry for sender
-    const statusSql = `
-      INSERT INTO MESSAGE_STATUS (MESSAGE_ID, USER_ID, STATUS)
-      VALUES (:newMessageId, :senderId, 'SENT')
-    `;
-    await connection.execute(statusSql, { newMessageId, senderId });
+    await connection.execute(
+      `INSERT INTO MESSAGE_STATUS (MESSAGE_ID, USER_ID, STATUS)
+       VALUES (:newMessageId, :senderId, 'SENT')`,
+      { newMessageId, senderId },
+    );
 
     await connection.commit();
 
@@ -161,11 +159,55 @@ export async function handleSendMessage(req, res) {
     };
 
     // 6. Broadcast message via Socket.IO to the room
+    let io = null;
     try {
-      const io = getIO();
+      io = getIO();
       io.to(`chat_${chatId}`).emit("receive_message", messagePayload);
     } catch (socketErr) {
       console.warn("Socket broadcast warning:", socketErr.message);
+    }
+
+    // 7. Dispatch in-app + OS push notifications to other chat members
+    try {
+      const recipientsRes = await connection.execute(
+        `SELECT cm.USER_ID, c.CHAT_TYPE, c.TITLE
+         FROM CHAT_MEMBER cm
+         JOIN CHAT c ON cm.CHAT_ID = c.CHAT_ID
+         WHERE cm.CHAT_ID = :chatId
+           AND cm.USER_ID <> :senderId
+           AND cm.LEFT_AT IS NULL`,
+        { chatId: Number(chatId), senderId: Number(senderId) },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+      );
+
+      const senderLabel =
+        senderInfo.FULL_NAME || senderInfo.USERNAME || "New Message";
+      const previewBody =
+        messageText?.trim() ||
+        (insertedAttachments.length > 0
+          ? `Sent ${insertedAttachments[0].FILE_NAME || "an attachment"}`
+          : "Sent a message");
+
+      const userSockets = getUserSockets();
+
+      for (const row of recipientsRes.rows || []) {
+        const notifTitle =
+          row.CHAT_TYPE === "GROUP" && row.TITLE
+            ? `${senderLabel} • ${row.TITLE}`
+            : senderLabel;
+
+        createAndSendNotification(io, userSockets, {
+          userId: row.USER_ID,
+          type: "MESSAGE",
+          title: notifTitle,
+          body: previewBody,
+          chatId: Number(chatId),
+        }).catch((nErr) =>
+          console.warn("Recipient notification error:", nErr.message),
+        );
+      }
+    } catch (notifErr) {
+      console.warn("Notification dispatch warning:", notifErr.message);
     }
 
     if (!res.headersSent) {
@@ -211,7 +253,6 @@ export async function handleGetMessages(req, res, chatId) {
   try {
     connection = await getConnection();
 
-    // 1. Verify membership
     const memberCheckSql = `
       SELECT 1 FROM CHAT_MEMBER 
       WHERE CHAT_ID = :chatId AND USER_ID = :userId
@@ -231,7 +272,6 @@ export async function handleGetMessages(req, res, chatId) {
       return;
     }
 
-    // 2. Fetch the newest `limit` messages first, then order chronologically (ASC)
     const messageSql = `
       SELECT * FROM (
         SELECT 
@@ -263,7 +303,6 @@ export async function handleGetMessages(req, res, chatId) {
 
     const messages = messageResult.rows;
 
-    // 3. Attach file details/URLs to relevant messages
     if (messages.length > 0) {
       const messageIds = messages.map((m) => m.MESSAGE_ID);
 
@@ -290,7 +329,6 @@ export async function handleGetMessages(req, res, chatId) {
         { outFormat: oracledb.OUT_FORMAT_OBJECT },
       );
 
-      // Group attachments by MESSAGE_ID
       const attachmentMap = {};
       attachmentResult.rows.forEach((att) => {
         if (!attachmentMap[att.MESSAGE_ID]) {
@@ -299,7 +337,6 @@ export async function handleGetMessages(req, res, chatId) {
         attachmentMap[att.MESSAGE_ID].push(att);
       });
 
-      // Embed attachments into message objects
       messages.forEach((m) => {
         m.ATTACHMENTS = attachmentMap[m.MESSAGE_ID] || [];
       });
