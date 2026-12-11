@@ -239,15 +239,27 @@ export async function handleSendMessage(req, res) {
   }
 }
 
-// Fetch latest message history for a specific chat (Paginated with Attachments)
+// Fetch message history with cursor pagination (beforeId / afterId) & attachments
 export async function handleGetMessages(req, res, chatId) {
   const userId = req.user?.userId;
   const parsedUrl = new URL(
     req.url,
     `http://${req.headers.host || "localhost"}`,
   );
-  const limit = parseInt(parsedUrl.searchParams.get("limit")) || 50;
-  const offset = parseInt(parsedUrl.searchParams.get("offset")) || 0;
+  const limit = Math.min(
+    Math.max(parseInt(parsedUrl.searchParams.get("limit"), 10) || 25, 1),
+    50,
+  );
+  const offset = Math.max(
+    parseInt(parsedUrl.searchParams.get("offset"), 10) || 0,
+    0,
+  );
+  const beforeId = parsedUrl.searchParams.get("beforeId")
+    ? Number(parsedUrl.searchParams.get("beforeId"))
+    : null;
+  const afterId = parsedUrl.searchParams.get("afterId")
+    ? Number(parsedUrl.searchParams.get("afterId"))
+    : null;
 
   let connection;
   try {
@@ -272,6 +284,23 @@ export async function handleGetMessages(req, res, chatId) {
       return;
     }
 
+    const fetchLimit = limit + 1;
+    let filterClause = `m.CHAT_ID = :chatId AND m.DELETED_FOR_ALL = 'N'`;
+    let paginationClause = `OFFSET :offset ROWS FETCH NEXT :fetchLimit ROWS ONLY`;
+    const binds = { chatId, fetchLimit };
+
+    if (afterId) {
+      filterClause += ` AND m.MESSAGE_ID > :afterId`;
+      paginationClause = `FETCH FIRST :fetchLimit ROWS ONLY`;
+      binds.afterId = afterId;
+    } else if (beforeId) {
+      filterClause += ` AND m.MESSAGE_ID < :beforeId`;
+      paginationClause = `FETCH FIRST :fetchLimit ROWS ONLY`;
+      binds.beforeId = beforeId;
+    } else {
+      binds.offset = offset;
+    }
+
     const messageSql = `
       SELECT * FROM (
         SELECT 
@@ -288,20 +317,23 @@ export async function handleGetMessages(req, res, chatId) {
           m.SENT_AT
         FROM MESSAGE m
         JOIN USERS u ON m.SENDER_ID = u.USER_ID
-        WHERE m.CHAT_ID = :chatId AND m.DELETED_FOR_ALL = 'N'
+        WHERE ${filterClause}
         ORDER BY m.SENT_AT DESC, m.MESSAGE_ID DESC
-        OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY
+        ${paginationClause}
       )
       ORDER BY SENT_AT ASC, MESSAGE_ID ASC
     `;
 
-    const messageResult = await connection.execute(
-      messageSql,
-      { chatId, offset, limit },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT },
-    );
+    const messageResult = await connection.execute(messageSql, binds, {
+      outFormat: oracledb.OUT_FORMAT_OBJECT,
+    });
 
-    const messages = messageResult.rows;
+    let messages = messageResult.rows || [];
+    const hasMore = !afterId && messages.length > limit;
+
+    if (messages.length > limit) {
+      messages = messages.slice(messages.length - limit);
+    }
 
     if (messages.length > 0) {
       const messageIds = messages.map((m) => m.MESSAGE_ID);
@@ -342,6 +374,9 @@ export async function handleGetMessages(req, res, chatId) {
       });
     }
 
+    const oldestMessageId =
+      messages.length > 0 ? messages[0].MESSAGE_ID : null;
+
     if (!res.headersSent) {
       res.writeHead(200);
       return res.end(
@@ -350,6 +385,8 @@ export async function handleGetMessages(req, res, chatId) {
           messages,
           limit,
           offset,
+          hasMore,
+          oldestMessageId,
         }),
       );
     }

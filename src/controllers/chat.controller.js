@@ -98,14 +98,29 @@ export async function handleCreateOrGetDirectChat(req, res) {
 }
 
 // Get all active chats for the logged-in user with latest message preview
+// Get active chats for the logged-in user (20 per page + search)
 export async function handleGetUserChats(req, res) {
   const userId = req.user?.userId || req.userId;
+  const parsedUrl = new URL(
+    req.url,
+    `http://${req.headers.host || "localhost"}`,
+  );
+  const limit = Math.min(
+    Math.max(parseInt(parsedUrl.searchParams.get("limit"), 10) || 20, 1),
+    50,
+  );
+  const offset = Math.max(
+    parseInt(parsedUrl.searchParams.get("offset"), 10) || 0,
+    0,
+  );
+  const search = (parsedUrl.searchParams.get("search") || "")
+    .trim()
+    .toLowerCase();
 
   let connection;
   try {
     connection = await getConnection();
 
-    // Primary query using verified CHAT, CHAT_MEMBER, USERS, and latest MESSAGE
     const primarySql = `
       SELECT 
         c.CHAT_ID,
@@ -151,57 +166,73 @@ export async function handleGetUserChats(req, res) {
       {
         outFormat: oracledb.OUT_FORMAT_OBJECT,
         fetchInfo: {
-          LAST_MESSAGE_TEXT: { type: oracledb.STRING }
-        }
-      }
+          LAST_MESSAGE_TEXT: { type: oracledb.STRING },
+        },
+      },
     );
 
-    // Optional saved contact names lookup (isolated so schema differences never break chat list)
     const savedNamesByContactId = new Map();
     try {
       const contactsResult = await connection.execute(
         `SELECT CONTACT_USER_ID, SAVED_NAME FROM CONTACTS WHERE USER_ID = :userId`,
         { userId },
-        { outFormat: oracledb.OUT_FORMAT_OBJECT }
+        { outFormat: oracledb.OUT_FORMAT_OBJECT },
       );
       for (const cRow of contactsResult.rows || []) {
         if (cRow.CONTACT_USER_ID != null && cRow.SAVED_NAME) {
-          savedNamesByContactId.set(String(cRow.CONTACT_USER_ID), cRow.SAVED_NAME);
+          savedNamesByContactId.set(
+            String(cRow.CONTACT_USER_ID),
+            cRow.SAVED_NAME,
+          );
         }
       }
     } catch {
       // Ignore if CONTACTS table/columns differ; fall back to FULL_NAME / USERNAME
     }
 
-    // Deduplicate by CHAT_ID in case a direct chat has duplicate member rows
     const seenChatIds = new Set();
-    const formattedChats = [];
+    const allFormattedChats = [];
 
     for (const row of result.rows || []) {
       const chatKey = String(row.CHAT_ID);
       if (seenChatIds.has(chatKey)) continue;
       seenChatIds.add(chatKey);
 
-      const isGroup = row.CHAT_TYPE === 'GROUP';
+      const isGroup = row.CHAT_TYPE === "GROUP";
       const savedContactName =
         !isGroup && row.OTHER_USER_ID != null
           ? savedNamesByContactId.get(String(row.OTHER_USER_ID))
           : null;
 
       const resolvedName = isGroup
-        ? row.TITLE || 'Group Chat'
+        ? row.TITLE || "Group Chat"
         : savedContactName ||
           row.OTHER_FULL_NAME ||
           row.OTHER_USERNAME ||
           row.TITLE ||
-          'Unknown User';
+          "Unknown User";
+
+      if (search) {
+        const haystacks = [
+          resolvedName,
+          row.OTHER_USERNAME,
+          row.OTHER_FULL_NAME,
+          row.LAST_MESSAGE_TEXT,
+        ]
+          .filter(Boolean)
+          .map((v) => String(v).toLowerCase());
+
+        if (!haystacks.some((h) => h.includes(search))) {
+          continue;
+        }
+      }
 
       const isOtherOnline =
-        row.OTHER_IS_ONLINE === 'Y' ||
+        row.OTHER_IS_ONLINE === "Y" ||
         row.OTHER_IS_ONLINE === 1 ||
         row.OTHER_IS_ONLINE === true;
 
-      formattedChats.push({
+      allFormattedChats.push({
         ...row,
         CHAT_NAME: resolvedName,
         chatId: row.CHAT_ID,
@@ -211,7 +242,7 @@ export async function handleGetUserChats(req, res) {
         title: resolvedName,
         chatName: resolvedName,
         DISPLAY_NAME: resolvedName,
-        lastMessage: row.LAST_MESSAGE_TEXT || '',
+        lastMessage: row.LAST_MESSAGE_TEXT || "",
         lastMessageTime: row.LAST_MESSAGE_SENT_AT || row.CREATED_AT,
         otherUser: !isGroup
           ? {
@@ -220,25 +251,42 @@ export async function handleGetUserChats(req, res) {
               fullName: row.OTHER_FULL_NAME,
               profilePicture: row.OTHER_PROFILE_PICTURE || null,
               isOnline: isOtherOnline,
-              lastSeen: row.OTHER_LAST_SEEN
+              lastSeen: row.OTHER_LAST_SEEN,
             }
-          : null
+          : null,
       });
     }
 
+    const pagedChats = allFormattedChats.slice(offset, offset + limit);
+    const hasMore = offset + limit < allFormattedChats.length;
+
     if (!res.headersSent) {
       res.writeHead(200);
-      return res.end(JSON.stringify({ chats: formattedChats }));
+      return res.end(
+        JSON.stringify({
+          chats: pagedChats,
+          limit,
+          offset,
+          hasMore,
+          total: allFormattedChats.length,
+        }),
+      );
     }
   } catch (err) {
-    console.error('Fetch Chats Error:', err?.errorNum || '', err?.message || err);
+    console.error(
+      "Fetch Chats Error:",
+      err?.errorNum || "",
+      err?.message || err,
+    );
     if (!res.headersSent) {
       res.writeHead(500);
-      return res.end(JSON.stringify({ error: 'Failed to fetch user chats' }));
+      return res.end(JSON.stringify({ error: "Failed to fetch user chats" }));
     }
   } finally {
     if (connection) {
-      try { await connection.close(); } catch (err) {}
+      try {
+        await connection.close();
+      } catch (err) {}
     }
   }
 }
