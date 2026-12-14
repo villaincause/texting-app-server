@@ -190,9 +190,11 @@ export async function handleSendMessage(req, res) {
         senderInfo.FULL_NAME || senderInfo.USERNAME || "New Message";
       const previewBody =
         messageText?.trim() ||
-        (insertedAttachments.length > 0
-          ? `Sent ${insertedAttachments[0].FILE_NAME || "an attachment"}`
-          : "Sent a message");
+        (messageType === "AUDIO"
+          ? "Sent a voice message"
+          : insertedAttachments.length > 0
+            ? `Sent ${insertedAttachments[0].FILE_NAME || "an attachment"}`
+            : "Sent a message");
 
       const userSockets = getUserSockets();
 

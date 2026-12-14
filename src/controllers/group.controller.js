@@ -13,7 +13,7 @@ const getRoleValue = (row) => {
   return row.ROLE || row.role || (Array.isArray(row) ? row[0] : null);
 };
 
-// 1. Create a Work or Study Group (with optional initial memberIds)
+// 1. Create a Work or Study Group (with optional initial memberIds from user's contacts)
 export const createGroup = async (req, res, body, userId) => {
   const { title, description, groupType, memberIds } = body; // groupType: 'WORK' or 'STUDY'
 
@@ -55,7 +55,7 @@ export const createGroup = async (req, res, body, userId) => {
       { autoCommit: false }
     );
 
-    // Add selected initial members (deduplicated, excluding creator)
+    // Add selected initial members (only from creator's registered CONTACTS, excluding creator)
     if (Array.isArray(memberIds) && memberIds.length > 0) {
       const uniqueMemberIds = [
         ...new Set(
@@ -70,10 +70,13 @@ export const createGroup = async (req, res, body, userId) => {
           `INSERT INTO CHAT_MEMBER (CHAT_ID, USER_ID, ROLE)
            SELECT :chatId, :memberId, 'MEMBER'
            FROM DUAL
-           WHERE NOT EXISTS (
+           WHERE EXISTS (
+             SELECT 1 FROM CONTACTS WHERE USER_ID = :userId AND CONTACT_USER_ID = :memberId
+           )
+           AND NOT EXISTS (
              SELECT 1 FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :memberId
            )`,
-          { chatId, memberId },
+          { chatId, memberId, userId },
           { autoCommit: false }
         );
       }
@@ -89,9 +92,13 @@ export const createGroup = async (req, res, body, userId) => {
   }
 };
 
-// 2. Add Member to Group
+// 2. Add Member to Group (Restricted to requester's registered contacts)
 export const addGroupMember = async (req, res, body, userId, chatId) => {
   const { targetUserId, role = 'MEMBER' } = body;
+
+  if (!targetUserId) {
+    return sendResponse(res, 400, { error: 'targetUserId is required' });
+  }
 
   let conn;
   try {
@@ -109,8 +116,23 @@ export const addGroupMember = async (req, res, body, userId, chatId) => {
       return sendResponse(res, 403, { error: 'Forbidden: Only group admins can add members' });
     }
 
+    // Verify targetUserId is in the requester's CONTACTS
+    const contactCheck = await conn.execute(
+      `SELECT 1 FROM CONTACTS WHERE USER_ID = :userId AND CONTACT_USER_ID = :targetUserId`,
+      { userId, targetUserId }
+    );
+
+    if (!contactCheck.rows.length) {
+      return sendResponse(res, 403, { error: 'You can only add people from your saved contacts' });
+    }
+
     await conn.execute(
-      `INSERT INTO CHAT_MEMBER (CHAT_ID, USER_ID, ROLE) VALUES (:chatId, :targetUserId, :role)`,
+      `INSERT INTO CHAT_MEMBER (CHAT_ID, USER_ID, ROLE)
+       SELECT :chatId, :targetUserId, :role
+       FROM DUAL
+       WHERE NOT EXISTS (
+         SELECT 1 FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :targetUserId
+       )`,
       { chatId, targetUserId, role },
       { autoCommit: true }
     );

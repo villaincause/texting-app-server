@@ -375,17 +375,25 @@ export async function handleGetGroupMembers(req, res, chatId) {
   }
 }
 
-// Add Member(s) to a Group Chat
+// Add Member(s) to a Group Chat (Restricted to requester's saved CONTACTS)
 export async function handleAddGroupMember(req, res, chatId) {
   const currentUserId = req.user?.userId || req.userId;
   const { targetUserId, memberIds, role } = req.body || {};
 
-  const targetIds =
+  const rawTargetIds =
     memberIds && Array.isArray(memberIds)
       ? memberIds
       : targetUserId
         ? [targetUserId]
         : [];
+
+  const targetIds = [
+    ...new Set(
+      rawTargetIds
+        .map((id) => Number(id))
+        .filter((id) => Number.isFinite(id) && id !== Number(currentUserId)),
+    ),
+  ];
 
   if (!chatId || targetIds.length === 0) {
     if (!res.headersSent) {
@@ -410,7 +418,7 @@ export async function handleAddGroupMember(req, res, chatId) {
     `;
     const authResult = await connection.execute(
       checkAuthSql,
-      { chatId, currentUserId },
+      { chatId: Number(chatId), currentUserId: Number(currentUserId) },
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
@@ -424,11 +432,43 @@ export async function handleAddGroupMember(req, res, chatId) {
       return;
     }
 
+    // Verify every target user is in the requester's saved CONTACTS
+    const contactsResult = await connection.execute(
+      `SELECT CONTACT_USER_ID FROM CONTACTS WHERE USER_ID = :currentUserId`,
+      { currentUserId: Number(currentUserId) },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    const allowedContactIds = new Set(
+      (contactsResult.rows || []).map((r) => Number(r.CONTACT_USER_ID)),
+    );
+
+    const hasUnauthorizedTarget = targetIds.some(
+      (uid) => !allowedContactIds.has(uid),
+    );
+
+    if (hasUnauthorizedTarget) {
+      if (!res.headersSent) {
+        res.writeHead(403);
+        return res.end(
+          JSON.stringify({
+            error: "You can only add people from your saved contacts",
+          }),
+        );
+      }
+      return;
+    }
+
     const insertSql = `
       INSERT INTO CHAT_MEMBER (CHAT_ID, USER_ID, ROLE, JOINED_AT)
       SELECT :chatId, :targetUserId, :role, SYSDATE
       FROM DUAL
-      WHERE NOT EXISTS (
+      WHERE EXISTS (
+        SELECT 1
+        FROM CONTACTS
+        WHERE USER_ID = :currentUserId AND CONTACT_USER_ID = :targetUserId
+      )
+      AND NOT EXISTS (
         SELECT 1 
         FROM CHAT_MEMBER 
         WHERE CHAT_ID = :chatId AND USER_ID = :targetUserId
@@ -440,7 +480,8 @@ export async function handleAddGroupMember(req, res, chatId) {
 
     for (const uid of targetIds) {
       const result = await connection.execute(insertSql, {
-        chatId,
+        chatId: Number(chatId),
+        currentUserId: Number(currentUserId),
         targetUserId: uid,
         role: assignedRole,
       });
@@ -481,6 +522,139 @@ export async function handleAddGroupMember(req, res, chatId) {
       return res.end(
         JSON.stringify({ error: "Failed to add member(s) to group" }),
       );
+    }
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch {}
+    }
+  }
+}
+
+// POST /api/chats/:chatId/leave or DELETE /api/chats/:chatId/members/me
+// Removes the current user from the group and transfers OWNER role if needed
+export async function handleLeaveGroup(req, res, chatId) {
+  const userId = req.user?.userId || req.userId;
+  const numericChatId = Number(chatId);
+  const numericUserId = Number(userId);
+
+  if (!Number.isFinite(numericChatId) || !Number.isFinite(numericUserId)) {
+    if (!res.headersSent) {
+      res.writeHead(400);
+      return res.end(JSON.stringify({ error: "Invalid chatId or userId" }));
+    }
+    return;
+  }
+
+  let connection;
+  try {
+    connection = await getConnection();
+
+    // Verify chat exists and is a GROUP
+    const chatRes = await connection.execute(
+      `SELECT CHAT_TYPE FROM CHAT WHERE CHAT_ID = :chatId`,
+      { chatId: numericChatId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    if (!chatRes.rows || chatRes.rows.length === 0) {
+      if (!res.headersSent) {
+        res.writeHead(404);
+        return res.end(JSON.stringify({ error: "Group not found" }));
+      }
+      return;
+    }
+
+    if (chatRes.rows[0].CHAT_TYPE !== "GROUP") {
+      if (!res.headersSent) {
+        res.writeHead(400);
+        return res.end(
+          JSON.stringify({ error: "You can only exit group chats" }),
+        );
+      }
+      return;
+    }
+
+    // Verify requester is currently in CHAT_MEMBER
+    const memberRes = await connection.execute(
+      `SELECT ROLE FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :userId`,
+      { chatId: numericChatId, userId: numericUserId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    if (!memberRes.rows || memberRes.rows.length === 0) {
+      if (!res.headersSent) {
+        res.writeHead(403);
+        return res.end(
+          JSON.stringify({ error: "You are not a member of this group" }),
+        );
+      }
+      return;
+    }
+
+    // Remove the user from CHAT_MEMBER
+    await connection.execute(
+      `DELETE FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :userId`,
+      { chatId: numericChatId, userId: numericUserId },
+      { autoCommit: false },
+    );
+
+    // Check remaining members; promote an ADMIN or oldest MEMBER to OWNER if no OWNER remains
+    const remainingRes = await connection.execute(
+      `SELECT USER_ID, ROLE
+       FROM CHAT_MEMBER
+       WHERE CHAT_ID = :chatId
+       ORDER BY CASE ROLE WHEN 'OWNER' THEN 1 WHEN 'ADMIN' THEN 2 ELSE 3 END, JOINED_AT ASC, USER_ID ASC`,
+      { chatId: numericChatId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    const remainingMembers = remainingRes.rows || [];
+    if (remainingMembers.length > 0) {
+      const hasOwner = remainingMembers.some((m) => m.ROLE === "OWNER");
+      if (!hasOwner) {
+        await connection.execute(
+          `UPDATE CHAT_MEMBER SET ROLE = 'OWNER' WHERE CHAT_ID = :chatId AND USER_ID = :newOwnerId`,
+          {
+            chatId: numericChatId,
+            newOwnerId: Number(remainingMembers[0].USER_ID),
+          },
+          { autoCommit: false },
+        );
+      }
+    }
+
+    await connection.commit();
+
+    try {
+      const io = getIO();
+      io.to(`chat_${numericChatId}`).emit("group_member_left", {
+        chatId: numericChatId,
+        userId: numericUserId,
+      });
+    } catch {}
+
+    if (!res.headersSent) {
+      res.writeHead(200);
+      return res.end(
+        JSON.stringify({
+          success: true,
+          message: "Exited group successfully",
+          chatId: numericChatId,
+        }),
+      );
+    }
+  } catch (err) {
+    console.error("Leave Group Error:", err);
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch {}
+    }
+    if (!res.headersSent) {
+      res.writeHead(500);
+      return res.end(JSON.stringify({ error: "Failed to exit group" }));
     }
   } finally {
     if (connection) {

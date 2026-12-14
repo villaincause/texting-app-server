@@ -4,6 +4,7 @@ import {
   handleGetUserChats,
   handleGetGroupMembers,
   handleAddGroupMember,
+  handleLeaveGroup,
   handleGetChatSharedResources,
   handleGetStarredMessages,
   handleUpdateChatWallpaper,
@@ -47,6 +48,13 @@ export async function handleChatRoutes(req, res) {
     req.method === "GET"
   ) {
     await handleGetUserChats(req, res);
+    return true;
+  }
+
+  // POST or DELETE /api/chats/:chatId/leave (Exit group)
+  const leaveMatch = pathname.match(/^\/api\/chats\/([^\/]+)\/leave\/?$/);
+  if (leaveMatch && (req.method === "POST" || req.method === "DELETE")) {
+    await handleLeaveGroup(req, res, leaveMatch[1]);
     return true;
   }
 
@@ -119,6 +127,15 @@ export async function handleChatRoutes(req, res) {
   );
   if (submissionMatch && req.method === "POST") {
     await handleSubmitAssignment(req, res, submissionMatch[1]);
+    return true;
+  }
+
+  // DELETE /api/chats/:chatId/members/me (Leave group)
+  const leaveMemberMeMatch = pathname.match(
+    /^\/api\/chats\/([^\/]+)\/members\/me\/?$/,
+  );
+  if (leaveMemberMeMatch && req.method === "DELETE") {
+    await handleLeaveGroup(req, res, leaveMemberMeMatch[1]);
     return true;
   }
 
