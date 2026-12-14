@@ -1,27 +1,58 @@
-import { authenticateToken } from '../middleware/auth.js';
-import { handleSendMessage, handleGetMessages } from '../controllers/message.controller.js';
+import { authenticateToken } from "../middleware/auth.js";
+import {
+  handleSendMessage,
+  handleGetMessages,
+  handleEditMessage,
+  handleToggleStarMessage,
+  handleDeleteMessage,
+} from "../controllers/message.controller.js";
 
 export async function handleMessageRoutes(req, res) {
-  const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const parsedUrl = new URL(
+    req.url,
+    `http://${req.headers.host || "localhost"}`,
+  );
   const pathname = parsedUrl.pathname;
 
-  if (!pathname.startsWith('/api/messages')) return false;
+  if (!pathname.startsWith("/api/messages")) return false;
 
-  // Authenticate User
   const user = authenticateToken(req, res);
   if (!user) return true;
 
   // POST /api/messages - Send Message
-  if ((pathname === '/api/messages' || pathname === '/api/messages/') && req.method === 'POST') {
+  if (
+    (pathname === "/api/messages" || pathname === "/api/messages/") &&
+    req.method === "POST"
+  ) {
     await handleSendMessage(req, res);
     return true;
   }
 
+  // POST /api/messages/:messageId/star - Toggle Star Message
+  const starMatch = pathname.match(/^\/api\/messages\/(\d+)\/star\/?$/);
+  if (starMatch && req.method === "POST") {
+    await handleToggleStarMessage(req, res, starMatch[1]);
+    return true;
+  }
+
+  // PATCH /api/messages/:messageId - Edit Own Message
+  const editMatch = pathname.match(/^\/api\/messages\/(\d+)\/?$/);
+  if (editMatch && req.method === "PATCH") {
+    await handleEditMessage(req, res, editMatch[1]);
+    return true;
+  }
+
+  // DELETE /api/messages/:messageId - Delete Message (me | everyone)
+  const deleteMatch = pathname.match(/^\/api\/messages\/(\d+)\/?$/);
+  if (deleteMatch && req.method === "DELETE") {
+    await handleDeleteMessage(req, res, deleteMatch[1]);
+    return true;
+  }
+
   // GET /api/messages/:chatId - Fetch Messages
-  const match = pathname.match(/^\/api\/messages\/(\d+)$/);
-  if (match && req.method === 'GET') {
-    const chatId = match[1];
-    await handleGetMessages(req, res, chatId);
+  const match = pathname.match(/^\/api\/messages\/(\d+)\/?$/);
+  if (match && req.method === "GET") {
+    await handleGetMessages(req, res, match[1]);
     return true;
   }
 

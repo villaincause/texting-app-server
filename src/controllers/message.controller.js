@@ -2,8 +2,9 @@ import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { createAndSendNotification } from "../services/notification.service.js";
 import { getIO, getUserSockets } from "../socket/socket.js";
+import { destroyCloudinaryAssets } from "../utils/cloudinary.delete.js";
 
-// Send a new message & update CHAT.LAST_MESSAGE_ID + Emit Socket Event & Notification
+// Send a new message (supports replyTo & isForwarded)
 export async function handleSendMessage(req, res) {
   const senderId = req.user?.userId;
   const {
@@ -11,6 +12,7 @@ export async function handleSendMessage(req, res) {
     messageText = null,
     messageType = "TEXT",
     replyTo = null,
+    isForwarded = false,
     attachments = [],
   } = req.body || {};
 
@@ -34,11 +36,13 @@ export async function handleSendMessage(req, res) {
     return;
   }
 
+  const forwardedFlag =
+    isForwarded === true || isForwarded === "Y" ? "Y" : "N";
+
   let connection;
   try {
     connection = await getConnection();
 
-    // 1. Verify user is a member of the chat
     const memberCheckSql = `
       SELECT 1 FROM CHAT_MEMBER 
       WHERE CHAT_ID = :chatId AND USER_ID = :senderId
@@ -58,7 +62,6 @@ export async function handleSendMessage(req, res) {
       return;
     }
 
-    // Fetch Sender Info
     const senderSql = `
       SELECT USERNAME, FULL_NAME, PROFILE_PICTURE 
       FROM USERS WHERE USER_ID = :senderId
@@ -70,10 +73,9 @@ export async function handleSendMessage(req, res) {
     );
     const senderInfo = senderResult.rows[0] || {};
 
-    // 2. Insert Message
     const insertMessageSql = `
-      INSERT INTO MESSAGE (CHAT_ID, SENDER_ID, MESSAGE_TEXT, MESSAGE_TYPE, REPLY_TO)
-      VALUES (:chatId, :senderId, :messageText, :messageType, :replyTo)
+      INSERT INTO MESSAGE (CHAT_ID, SENDER_ID, MESSAGE_TEXT, MESSAGE_TYPE, REPLY_TO, IS_FORWARDED)
+      VALUES (:chatId, :senderId, :messageText, :messageType, :replyTo, :isForwarded)
       RETURNING MESSAGE_ID INTO :messageId
     `;
 
@@ -83,6 +85,7 @@ export async function handleSendMessage(req, res) {
       messageText,
       messageType,
       replyTo,
+      isForwarded: forwardedFlag,
       messageId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
     };
 
@@ -92,7 +95,6 @@ export async function handleSendMessage(req, res) {
     );
     const newMessageId = messageResult.outBinds.messageId[0];
 
-    // 3. Insert Attachments if provided
     const insertedAttachments = [];
     if (attachments && attachments.length > 0) {
       const insertAttachmentSql = `
@@ -102,13 +104,18 @@ export async function handleSendMessage(req, res) {
       `;
 
       for (const att of attachments) {
-        const filePath = att.url || att.filePath;
+        const filePath = att.url || att.URL || att.filePath || att.FILE_PATH;
+        if (!filePath) continue;
+        const fileName = att.fileName || att.FILE_NAME || null;
+        const fileType = att.fileType || att.FILE_TYPE || null;
+        const fileSize = att.fileSize || att.FILE_SIZE || null;
+
         const attBindVars = {
           messageId: newMessageId,
-          fileName: att.fileName || null,
-          filePath: filePath,
-          fileType: att.fileType || null,
-          fileSize: att.fileSize || null,
+          fileName,
+          filePath,
+          fileType,
+          fileSize,
           attId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
         };
         const attRes = await connection.execute(
@@ -118,21 +125,19 @@ export async function handleSendMessage(req, res) {
         insertedAttachments.push({
           ATTACHMENT_ID: attRes.outBinds.attId[0],
           MESSAGE_ID: newMessageId,
-          FILE_NAME: att.fileName || null,
+          FILE_NAME: fileName,
           URL: filePath,
-          FILE_TYPE: att.fileType || null,
-          FILE_SIZE: att.fileSize || null,
+          FILE_TYPE: fileType,
+          FILE_SIZE: fileSize,
         });
       }
     }
 
-    // 4. Update LAST_MESSAGE_ID in CHAT table
     await connection.execute(
       `UPDATE CHAT SET LAST_MESSAGE_ID = :newMessageId WHERE CHAT_ID = :chatId`,
       { newMessageId, chatId },
     );
 
-    // 5. Create Initial SENT status entry for sender
     await connection.execute(
       `INSERT INTO MESSAGE_STATUS (MESSAGE_ID, USER_ID, STATUS)
        VALUES (:newMessageId, :senderId, 'SENT')`,
@@ -153,12 +158,14 @@ export async function handleSendMessage(req, res) {
       MESSAGE_TEXT: messageText,
       MESSAGE_TYPE: messageType,
       REPLY_TO: replyTo,
+      IS_FORWARDED: forwardedFlag,
       IS_EDITED: "N",
+      IS_STARRED: "N",
+      DELETED_FOR_ALL: "N",
       SENT_AT: sentAt,
       ATTACHMENTS: insertedAttachments,
     };
 
-    // 6. Broadcast message via Socket.IO to the room
     let io = null;
     try {
       io = getIO();
@@ -167,7 +174,6 @@ export async function handleSendMessage(req, res) {
       console.warn("Socket broadcast warning:", socketErr.message);
     }
 
-    // 7. Dispatch in-app + OS push notifications to other chat members
     try {
       const recipientsRes = await connection.execute(
         `SELECT cm.USER_ID, c.CHAT_TYPE, c.TITLE
@@ -224,7 +230,7 @@ export async function handleSendMessage(req, res) {
     if (connection) {
       try {
         await connection.rollback();
-      } catch (rErr) {}
+      } catch {}
     }
     if (!res.headersSent) {
       res.writeHead(500);
@@ -234,12 +240,12 @@ export async function handleSendMessage(req, res) {
     if (connection) {
       try {
         await connection.close();
-      } catch (err) {}
+      } catch {}
     }
   }
 }
 
-// Fetch message history with cursor pagination (beforeId / afterId) & attachments
+// Fetch message history with cursor pagination, per-user IS_STARRED & delete filtering
 export async function handleGetMessages(req, res, chatId) {
   const userId = req.user?.userId;
   const parsedUrl = new URL(
@@ -285,9 +291,21 @@ export async function handleGetMessages(req, res, chatId) {
     }
 
     const fetchLimit = limit + 1;
-    let filterClause = `m.CHAT_ID = :chatId AND m.DELETED_FOR_ALL = 'N'`;
+    let filterClause = `
+      m.CHAT_ID = :chatId
+      AND NOT EXISTS (
+        SELECT 1
+        FROM MESSAGE_DELETE md
+        WHERE md.MESSAGE_ID = m.MESSAGE_ID
+          AND md.USER_ID = :userId
+      )
+    `;
     let paginationClause = `OFFSET :offset ROWS FETCH NEXT :fetchLimit ROWS ONLY`;
-    const binds = { chatId, fetchLimit };
+    const binds = {
+      chatId: Number(chatId),
+      userId: Number(userId),
+      fetchLimit,
+    };
 
     if (afterId) {
       filterClause += ` AND m.MESSAGE_ID > :afterId`;
@@ -313,10 +331,16 @@ export async function handleGetMessages(req, res, chatId) {
           m.MESSAGE_TEXT,
           m.MESSAGE_TYPE,
           m.REPLY_TO,
+          m.IS_FORWARDED,
           m.IS_EDITED,
-          m.SENT_AT
+          m.DELETED_FOR_ALL,
+          m.SENT_AT,
+          CASE WHEN sm.STAR_ID IS NOT NULL THEN 'Y' ELSE 'N' END AS IS_STARRED
         FROM MESSAGE m
         JOIN USERS u ON m.SENDER_ID = u.USER_ID
+        LEFT JOIN STARRED_MESSAGE sm
+          ON sm.MESSAGE_ID = m.MESSAGE_ID
+          AND sm.USER_ID = :userId
         WHERE ${filterClause}
         ORDER BY m.SENT_AT DESC, m.MESSAGE_ID DESC
         ${paginationClause}
@@ -370,7 +394,8 @@ export async function handleGetMessages(req, res, chatId) {
       });
 
       messages.forEach((m) => {
-        m.ATTACHMENTS = attachmentMap[m.MESSAGE_ID] || [];
+        m.ATTACHMENTS =
+          m.DELETED_FOR_ALL === "Y" ? [] : attachmentMap[m.MESSAGE_ID] || [];
       });
     }
 
@@ -400,7 +425,379 @@ export async function handleGetMessages(req, res, chatId) {
     if (connection) {
       try {
         await connection.close();
-      } catch (err) {}
+      } catch {}
+    }
+  }
+}
+
+// PATCH /api/messages/:messageId - Edit sender's own text message
+export async function handleEditMessage(req, res, messageId) {
+  const userId = req.user?.userId;
+  const trimmedText = String(req.body?.messageText || "").trim();
+
+  if (!trimmedText) {
+    if (!res.headersSent) {
+      res.writeHead(400);
+      return res.end(
+        JSON.stringify({ error: "Updated message text is required" }),
+      );
+    }
+    return;
+  }
+
+  let connection;
+  try {
+    connection = await getConnection();
+
+    const checkRes = await connection.execute(
+      `SELECT CHAT_ID, SENDER_ID, DELETED_FOR_ALL
+       FROM MESSAGE
+       WHERE MESSAGE_ID = :messageId`,
+      { messageId: Number(messageId) },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    const row = checkRes.rows?.[0];
+    if (!row || row.DELETED_FOR_ALL === "Y") {
+      if (!res.headersSent) {
+        res.writeHead(404);
+        return res.end(JSON.stringify({ error: "Message not found" }));
+      }
+      return;
+    }
+
+    if (Number(row.SENDER_ID) !== Number(userId)) {
+      if (!res.headersSent) {
+        res.writeHead(403);
+        return res.end(
+          JSON.stringify({ error: "You can only edit your own messages" }),
+        );
+      }
+      return;
+    }
+
+    await connection.execute(
+      `UPDATE MESSAGE
+       SET MESSAGE_TEXT = :messageText,
+           IS_EDITED = 'Y',
+           EDITED_AT = CURRENT_TIMESTAMP
+       WHERE MESSAGE_ID = :messageId`,
+      { messageText: trimmedText, messageId: Number(messageId) },
+    );
+
+    await connection.commit();
+
+    const editedAt = new Date().toISOString();
+    const payload = {
+      messageId: Number(messageId),
+      chatId: Number(row.CHAT_ID),
+      messageText: trimmedText,
+      isEdited: "Y",
+      editedAt,
+    };
+
+    try {
+      const io = getIO();
+      io.to(`chat_${row.CHAT_ID}`).emit("message_edited", payload);
+    } catch {}
+
+    if (!res.headersSent) {
+      res.writeHead(200);
+      return res.end(JSON.stringify({ data: payload }));
+    }
+  } catch (err) {
+    console.error("Edit Message Error:", err);
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch {}
+    }
+    if (!res.headersSent) {
+      res.writeHead(500);
+      return res.end(JSON.stringify({ error: "Failed to edit message" }));
+    }
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch {}
+    }
+  }
+}
+
+// POST /api/messages/:messageId/star - Toggle star/unstar for the current user
+export async function handleToggleStarMessage(req, res, messageId) {
+  const userId = req.user?.userId;
+
+  let connection;
+  try {
+    connection = await getConnection();
+
+    const msgRes = await connection.execute(
+      `SELECT m.CHAT_ID
+       FROM MESSAGE m
+       JOIN CHAT_MEMBER cm ON cm.CHAT_ID = m.CHAT_ID AND cm.USER_ID = :userId
+       WHERE m.MESSAGE_ID = :messageId AND m.DELETED_FOR_ALL = 'N'`,
+      { messageId: Number(messageId), userId: Number(userId) },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    const msgRow = msgRes.rows?.[0];
+    if (!msgRow) {
+      if (!res.headersSent) {
+        res.writeHead(404);
+        return res.end(
+          JSON.stringify({ error: "Message not found or access denied" }),
+        );
+      }
+      return;
+    }
+
+    const existingRes = await connection.execute(
+      `SELECT STAR_ID FROM STARRED_MESSAGE
+       WHERE USER_ID = :userId AND MESSAGE_ID = :messageId`,
+      { userId: Number(userId), messageId: Number(messageId) },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    let starred = false;
+    if (existingRes.rows && existingRes.rows.length > 0) {
+      await connection.execute(
+        `DELETE FROM STARRED_MESSAGE
+         WHERE USER_ID = :userId AND MESSAGE_ID = :messageId`,
+        { userId: Number(userId), messageId: Number(messageId) },
+      );
+      starred = false;
+    } else {
+      await connection.execute(
+        `INSERT INTO STARRED_MESSAGE (USER_ID, MESSAGE_ID, CHAT_ID)
+         VALUES (:userId, :messageId, :chatId)`,
+        {
+          userId: Number(userId),
+          messageId: Number(messageId),
+          chatId: Number(msgRow.CHAT_ID),
+        },
+      );
+      starred = true;
+    }
+
+    await connection.commit();
+
+    if (!res.headersSent) {
+      res.writeHead(200);
+      return res.end(
+        JSON.stringify({
+          messageId: Number(messageId),
+          chatId: Number(msgRow.CHAT_ID),
+          starred,
+        }),
+      );
+    }
+  } catch (err) {
+    console.error("Toggle Star Error:", err);
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch {}
+    }
+    if (!res.headersSent) {
+      res.writeHead(500);
+      return res.end(JSON.stringify({ error: "Failed to star message" }));
+    }
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch {}
+    }
+  }
+}
+
+// DELETE /api/messages/:messageId?mode=me|everyone - Delete message
+export async function handleDeleteMessage(req, res, messageId) {
+  const userId = Number(req.user?.userId);
+  const targetMessageId = Number(messageId);
+  const parsedUrl = new URL(
+    req.url,
+    `http://${req.headers.host || "localhost"}`,
+  );
+  const mode = String(
+    req.body?.mode || parsedUrl.searchParams.get("mode") || "me",
+  ).toLowerCase();
+
+  if (!targetMessageId || !userId) {
+    if (!res.headersSent) {
+      res.writeHead(400);
+      return res.end(JSON.stringify({ error: "Invalid message or user ID" }));
+    }
+    return;
+  }
+
+  if (mode !== "me" && mode !== "everyone") {
+    if (!res.headersSent) {
+      res.writeHead(400);
+      return res.end(
+        JSON.stringify({ error: "Delete mode must be 'me' or 'everyone'" }),
+      );
+    }
+    return;
+  }
+
+  let connection;
+  try {
+    connection = await getConnection();
+
+    const msgRes = await connection.execute(
+      `SELECT m.MESSAGE_ID, m.CHAT_ID, m.SENDER_ID, m.DELETED_FOR_ALL
+       FROM MESSAGE m
+       JOIN CHAT_MEMBER cm
+         ON cm.CHAT_ID = m.CHAT_ID AND cm.USER_ID = :userId
+       WHERE m.MESSAGE_ID = :messageId`,
+      { messageId: targetMessageId, userId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    const msg = msgRes.rows?.[0];
+    if (!msg) {
+      if (!res.headersSent) {
+        res.writeHead(404);
+        return res.end(
+          JSON.stringify({ error: "Message not found or access denied" }),
+        );
+      }
+      return;
+    }
+
+    const chatId = Number(msg.CHAT_ID);
+
+    if (mode === "me") {
+      await connection.execute(
+        `MERGE INTO MESSAGE_DELETE target
+         USING (SELECT :messageId AS MESSAGE_ID, :userId AS USER_ID FROM DUAL) src
+         ON (target.MESSAGE_ID = src.MESSAGE_ID AND target.USER_ID = src.USER_ID)
+         WHEN NOT MATCHED THEN
+           INSERT (MESSAGE_ID, USER_ID) VALUES (src.MESSAGE_ID, src.USER_ID)`,
+        { messageId: targetMessageId, userId },
+      );
+
+      await connection.execute(
+        `DELETE FROM STARRED_MESSAGE
+         WHERE MESSAGE_ID = :messageId AND USER_ID = :userId`,
+        { messageId: targetMessageId, userId },
+      );
+
+      await connection.commit();
+
+      if (!res.headersSent) {
+        res.writeHead(200);
+        return res.end(
+          JSON.stringify({
+            success: true,
+            mode: "me",
+            messageId: targetMessageId,
+            chatId,
+          }),
+        );
+      }
+      return;
+    }
+
+    // mode === "everyone": only the original sender can delete for everyone
+    if (Number(msg.SENDER_ID) !== userId) {
+      if (!res.headersSent) {
+        res.writeHead(403);
+        return res.end(
+          JSON.stringify({
+            error: "You can only delete your own messages for everyone",
+          }),
+        );
+      }
+      return;
+    }
+
+    // 1. Fetch attachment paths before deleting rows
+    const attRes = await connection.execute(
+      `SELECT FILE_PATH FROM ATTACHMENT WHERE MESSAGE_ID = :messageId`,
+      { messageId: targetMessageId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    const filePaths = (attRes.rows || [])
+      .map((row) => row.FILE_PATH)
+      .filter(Boolean);
+
+    // 2. Delete assets from Cloudinary
+    if (filePaths.length > 0) {
+      await destroyCloudinaryAssets(filePaths);
+    }
+
+    // 3. Delete attachment, star & reaction records, and mark message DELETED_FOR_ALL = 'Y'
+    await connection.execute(
+      `DELETE FROM ATTACHMENT WHERE MESSAGE_ID = :messageId`,
+      { messageId: targetMessageId },
+    );
+
+    await connection.execute(
+      `DELETE FROM STARRED_MESSAGE WHERE MESSAGE_ID = :messageId`,
+      { messageId: targetMessageId },
+    );
+
+    await connection.execute(
+      `DELETE FROM MESSAGE_REACTION WHERE MESSAGE_ID = :messageId`,
+      { messageId: targetMessageId },
+    );
+
+    await connection.execute(
+      `UPDATE MESSAGE
+       SET MESSAGE_TEXT = NULL,
+           MESSAGE_TYPE = 'TEXT',
+           DELETED_FOR_ALL = 'Y',
+           EDITED_AT = CURRENT_TIMESTAMP
+       WHERE MESSAGE_ID = :messageId`,
+      { messageId: targetMessageId },
+    );
+
+    await connection.commit();
+
+    // 4. Broadcast deletion to all participants in the chat room
+    try {
+      const io = getIO();
+      io.to(`chat_${chatId}`).emit("message_deleted", {
+        chatId,
+        messageId: targetMessageId,
+        mode: "everyone",
+      });
+    } catch (socketErr) {
+      console.warn("Socket delete broadcast warning:", socketErr.message);
+    }
+
+    if (!res.headersSent) {
+      res.writeHead(200);
+      return res.end(
+        JSON.stringify({
+          success: true,
+          mode: "everyone",
+          messageId: targetMessageId,
+          chatId,
+        }),
+      );
+    }
+  } catch (err) {
+    console.error("Delete Message Error:", err);
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch {}
+    }
+    if (!res.headersSent) {
+      res.writeHead(500);
+      return res.end(JSON.stringify({ error: "Failed to delete message" }));
+    }
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch {}
     }
   }
 }
