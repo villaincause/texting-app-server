@@ -1,7 +1,7 @@
-import oracledb from 'oracledb';
-import { getConnection } from '../config/database.js';
+import oracledb from "oracledb";
+import { getConnection } from "../config/database.js";
+import { getIO, getUserSockets } from "../socket/socket.js";
 
-// Helper to check if a user muted a specific chat
 export const isChatMuted = async (userId, chatId) => {
   if (!chatId) return false;
   let conn;
@@ -11,55 +11,129 @@ export const isChatMuted = async (userId, chatId) => {
       `SELECT MUTED_UNTIL 
        FROM CHAT_MUTE_PREFERENCES 
        WHERE USER_ID = :userId AND CHAT_ID = :chatId`,
-      { userId, chatId }
+      { userId: Number(userId), chatId: Number(chatId) },
     );
 
     if (!result.rows || result.rows.length === 0) return false;
 
     const row = result.rows[0];
-    const mutedUntil = row.MUTED_UNTIL || row.muted_until || (Array.isArray(row) ? row[0] : null);
+    const mutedUntil =
+      row.MUTED_UNTIL || row.muted_until || (Array.isArray(row) ? row[0] : null);
 
     if (!mutedUntil) return false;
 
-    // Check if the mute expiration is still in the future
     return new Date(mutedUntil) > new Date();
   } catch (err) {
-    console.error('Error checking mute status:', err);
+    console.error("Error checking mute status:", err);
     return false;
   } finally {
     if (conn) await conn.close();
   }
 };
 
-// Insert notification into Oracle DB and emit via Socket.io if recipient is online
-export const createAndSendNotification = async (io, userSockets, {
-  userId,
-  type,
-  title,
-  body,
-  chatId = null,
-  assignmentId = null
-}) => {
+async function sendExpoPushNotifications(tokens, payload, conn = null) {
+  const validTokens = [...new Set(tokens)].filter(
+    (t) =>
+      typeof t === "string" &&
+      (t.startsWith("ExponentPushToken[") || t.startsWith("ExpoPushToken[")),
+  );
+
+  if (validTokens.length === 0) {
+    console.warn("[Push Dispatch] No valid Expo push tokens found:", tokens);
+    return;
+  }
+
+  // Send each token individually so tokens from different Expo projects
+  // never trigger PUSH_TOO_MANY_EXPERIENCE_IDS and block valid devices
+  await Promise.allSettled(
+    validTokens.map(async (to) => {
+      const message = {
+        to,
+        sound: "default",
+        title: payload.title,
+        body: payload.body,
+        priority: "high",
+        channelId: "messages",
+        categoryId: payload.categoryId || "CHAT_MESSAGE",
+        data: {
+          notificationId: payload.notificationId,
+          type: payload.type,
+          chatId: payload.chatId,
+          assignmentId: payload.assignmentId,
+        },
+      };
+
+      try {
+        const response = await fetch("https://exp.host/--/api/v2/push/send", {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Accept-encoding": "gzip, deflate",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(message),
+        });
+
+        const pushResult = await response.json();
+        console.log(
+          `[Expo Push Response] (${to}):`,
+          JSON.stringify(pushResult),
+        );
+
+        const ticket = Array.isArray(pushResult?.data)
+          ? pushResult.data[0]
+          : pushResult?.data;
+
+        if (
+          conn &&
+          ticket?.status === "error" &&
+          ticket?.details?.error === "DeviceNotRegistered"
+        ) {
+          await conn.execute(
+            `DELETE FROM USER_DEVICE WHERE FCM_TOKEN = :token`,
+            { token: to },
+            { autoCommit: true },
+          );
+          console.log(`[Push Cleanup] Removed unregistered token: ${to}`);
+        }
+      } catch (err) {
+        console.error(`Expo push dispatch error (${to}):`, err);
+      }
+    }),
+  );
+}
+
+export const createAndSendNotification = async (
+  io,
+  userSockets,
+  {
+    userId,
+    type = "MESSAGE",
+    title,
+    body,
+    chatId = null,
+    assignmentId = null,
+  },
+) => {
   let conn;
   try {
     conn = await getConnection();
 
-    // Fix: Table name is NOTIFICATION (Singular)
     const result = await conn.execute(
       `INSERT INTO NOTIFICATION (USER_ID, TYPE, TITLE, BODY, CHAT_ID, ASSIGNMENT_ID)
        VALUES (:userId, :type, :title, :body, :chatId, :assignmentId)
        RETURNING NOTIFICATION_ID, CREATED_AT INTO :notifId, :createdAt`,
       {
-        userId,
+        userId: Number(userId),
         type,
         title,
         body,
-        chatId,
-        assignmentId,
+        chatId: chatId ? Number(chatId) : null,
+        assignmentId: assignmentId ? Number(assignmentId) : null,
         notifId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
-        createdAt: { type: oracledb.DATE, dir: oracledb.BIND_OUT }
+        createdAt: { type: oracledb.DATE, dir: oracledb.BIND_OUT },
       },
-      { autoCommit: true }
+      { autoCommit: true },
     );
 
     const notificationId = result.outBinds.notifId[0];
@@ -67,33 +141,76 @@ export const createAndSendNotification = async (io, userSockets, {
 
     const notificationPayload = {
       notificationId,
-      userId,
+      userId: Number(userId),
       type,
       title,
       body,
-      chatId,
-      assignmentId,
-      isRead: 'N',
+      chatId: chatId ? Number(chatId) : null,
+      assignmentId: assignmentId ? Number(assignmentId) : null,
+      isRead: "N",
       createdAt,
       action: {
-        screen: assignmentId ? 'SUBMISSION_SCREEN' : 'CHAT_SCREEN',
-        targetId: assignmentId || chatId
-      }
+        screen: assignmentId ? "SUBMISSION_SCREEN" : "CHAT_SCREEN",
+        targetId: assignmentId || chatId,
+      },
     };
 
-    // Emit live event only if recipient hasn't muted the chat
     const muted = chatId ? await isChatMuted(userId, chatId) : false;
-    
-    if (!muted && userSockets) {
-      const socketId = userSockets.get(Number(userId));
-      if (socketId) {
-        io.to(socketId).emit('notification:new', notificationPayload);
+    if (muted) {
+      return notificationPayload;
+    }
+
+    // 1. Emit live socket event for in-app banner
+    try {
+      const activeIo = io || getIO();
+      const socketsMap = userSockets || getUserSockets();
+      const userSocketEntry = socketsMap?.get(Number(userId));
+
+      if (activeIo && userSocketEntry) {
+        if (userSocketEntry instanceof Set) {
+          for (const socketId of userSocketEntry) {
+            activeIo.to(socketId).emit("notification:new", notificationPayload);
+          }
+        } else if (typeof userSocketEntry === "string") {
+          activeIo
+            .to(userSocketEntry)
+            .emit("notification:new", notificationPayload);
+        }
       }
+    } catch (socketErr) {
+      console.warn("Socket notification emit skipped:", socketErr.message);
+    }
+
+    // 2. Dispatch OS push notification (with Reply & Mute actions when chatId exists)
+    const tokenRes = await conn.execute(
+      `SELECT DISTINCT FCM_TOKEN
+       FROM USER_DEVICE
+       WHERE USER_ID = :userId AND FCM_TOKEN IS NOT NULL`,
+      { userId: Number(userId) },
+    );
+
+    const tokens = (tokenRes.rows || [])
+      .map((r) => r.FCM_TOKEN ?? r[0])
+      .filter(Boolean);
+
+    console.log(
+      `[Push Dispatch] userId=${userId}, tokensFound=${tokens.length}`,
+    );
+
+    if (tokens.length > 0) {
+      await sendExpoPushNotifications(
+        tokens,
+        {
+          ...notificationPayload,
+          categoryId: chatId && !assignmentId ? "CHAT_MESSAGE" : "GENERAL",
+        },
+        conn,
+      );
     }
 
     return notificationPayload;
   } catch (err) {
-    console.error('Failed to create notification:', err);
+    console.error("Failed to create notification:", err);
     throw err;
   } finally {
     if (conn) await conn.close();

@@ -13,9 +13,9 @@ const getRoleValue = (row) => {
   return row.ROLE || row.role || (Array.isArray(row) ? row[0] : null);
 };
 
-// 1. Create a Work or Study Group
+// 1. Create a Work or Study Group (with optional initial memberIds)
 export const createGroup = async (req, res, body, userId) => {
-  const { title, description, groupType } = body; // groupType: 'WORK' or 'STUDY'
+  const { title, description, groupType, memberIds } = body; // groupType: 'WORK' or 'STUDY'
 
   if (!title || !groupType) {
     return sendResponse(res, 400, { error: 'Group title and groupType are required' });
@@ -54,6 +54,30 @@ export const createGroup = async (req, res, body, userId) => {
       { chatId, userId },
       { autoCommit: false }
     );
+
+    // Add selected initial members (deduplicated, excluding creator)
+    if (Array.isArray(memberIds) && memberIds.length > 0) {
+      const uniqueMemberIds = [
+        ...new Set(
+          memberIds
+            .map((id) => Number(id))
+            .filter((id) => Number.isFinite(id) && id !== Number(userId))
+        ),
+      ];
+
+      for (const memberId of uniqueMemberIds) {
+        await conn.execute(
+          `INSERT INTO CHAT_MEMBER (CHAT_ID, USER_ID, ROLE)
+           SELECT :chatId, :memberId, 'MEMBER'
+           FROM DUAL
+           WHERE NOT EXISTS (
+             SELECT 1 FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :memberId
+           )`,
+          { chatId, memberId },
+          { autoCommit: false }
+        );
+      }
+    }
 
     await conn.commit();
     return sendResponse(res, 201, { message: 'Group created successfully', chatId });
