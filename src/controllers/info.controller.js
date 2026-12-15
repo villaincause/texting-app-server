@@ -2,6 +2,7 @@ import oracledb from 'oracledb';
 import { getConnection } from '../config/database.js';
 import { createAndSendNotification } from '../services/notification.service.js';
 import { getIO } from '../socket/socket.js';
+import { encryptText } from '../utils/encryption.js';
 
 // Helper function to check user role in a chat
 async function getUserRole(connection, chatId, userId) {
@@ -69,6 +70,7 @@ async function insertGroupAnnouncementMessage(
   );
   const senderInfo = senderRes.rows[0] || {};
 
+  const encryptedMessageText = encryptText(messageText);
   let messageType = 'ANNOUNCEMENT';
   let newMessageId;
 
@@ -80,7 +82,7 @@ async function insertGroupAnnouncementMessage(
       {
         chatId,
         senderId,
-        messageText,
+        messageText: encryptedMessageText,
         messageType,
         messageId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
       }
@@ -97,7 +99,7 @@ async function insertGroupAnnouncementMessage(
         {
           chatId,
           senderId,
-          messageText,
+          messageText: encryptedMessageText,
           messageType,
           messageId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
         }
@@ -126,11 +128,12 @@ async function insertGroupAnnouncementMessage(
         fileName
       );
       const fileSize = Number(att.fileSize || att.size || 0);
+      const encryptedFilePath = encryptText(filePath);
 
       const attRes = await connection.execute(insertAttachmentSql, {
         messageId: newMessageId,
         fileName,
-        filePath,
+        filePath: encryptedFilePath,
         fileType: safeFileType,
         fileSize,
         attId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },

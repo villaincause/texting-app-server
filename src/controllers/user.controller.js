@@ -1,22 +1,40 @@
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 
-// Get All Users (For member selection / directory)
+// Get Registered Contacts Only (Scoped to current user's CONTACTS so non-contacts are never exposed)
 export async function handleGetAllUsers(req, res) {
+  const userId = req.user?.userId;
+
+  if (!userId) {
+    res.writeHead(401, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Unauthorized" }));
+  }
+
   let connection;
   try {
     connection = await getConnection();
 
-    // Select available users from the database
     const sql = `
-      SELECT USER_ID, USERNAME, EMAIL, PHONE_NUMBER, FULL_NAME, PROFILE_PICTURE, BIO, ACCOUNT_STATUS, IS_ONLINE
-      FROM USERS
-      ORDER BY FULL_NAME ASC
+      SELECT 
+        u.USER_ID,
+        u.USERNAME,
+        u.EMAIL,
+        u.PHONE_NUMBER,
+        NVL(c.SAVED_NAME, u.FULL_NAME) AS FULL_NAME,
+        c.SAVED_NAME,
+        u.PROFILE_PICTURE,
+        u.BIO,
+        u.ACCOUNT_STATUS,
+        u.IS_ONLINE
+      FROM CONTACTS c
+      JOIN USERS u ON c.CONTACT_USER_ID = u.USER_ID
+      WHERE c.USER_ID = :userId
+      ORDER BY NVL(c.SAVED_NAME, NVL(u.FULL_NAME, u.USERNAME)) ASC
     `;
 
     const result = await connection.execute(
       sql,
-      {},
+      { userId },
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
@@ -24,21 +42,26 @@ export async function handleGetAllUsers(req, res) {
       userId: user.USER_ID,
       USER_ID: user.USER_ID,
       username: user.USERNAME,
+      USERNAME: user.USERNAME,
       email: user.EMAIL,
       phoneNumber: user.PHONE_NUMBER,
+      PHONE_NUMBER: user.PHONE_NUMBER,
+      savedName: user.SAVED_NAME || null,
+      SAVED_NAME: user.SAVED_NAME || null,
       fullName: user.FULL_NAME,
       FULL_NAME: user.FULL_NAME,
       profilePicture: user.PROFILE_PICTURE || null,
+      PROFILE_PICTURE: user.PROFILE_PICTURE || null,
       bio: user.BIO || null,
       accountStatus: user.ACCOUNT_STATUS,
       isOnline: Boolean(user.IS_ONLINE),
     }));
 
-    res.writeHead(200);
+    res.writeHead(200, { "Content-Type": "application/json" });
     return res.end(JSON.stringify({ users }));
   } catch (err) {
     console.error("Get All Users Error:", err);
-    res.writeHead(500);
+    res.writeHead(500, { "Content-Type": "application/json" });
     return res.end(
       JSON.stringify({
         error: "Failed to retrieve users",

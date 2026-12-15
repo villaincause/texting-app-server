@@ -3,8 +3,9 @@ import { getConnection } from "../config/database.js";
 import { createAndSendNotification } from "../services/notification.service.js";
 import { getIO, getUserSockets } from "../socket/socket.js";
 import { destroyCloudinaryAssets } from "../utils/cloudinary.delete.js";
+import { decryptText, encryptText } from "../utils/encryption.js";
 
-// Send a new message (supports replyTo & isForwarded)
+// Send a new message (supports replyTo, isForwarded & AES-256-GCM at rest)
 export async function handleSendMessage(req, res) {
   const senderId = req.user?.userId;
   const {
@@ -34,6 +35,22 @@ export async function handleSendMessage(req, res) {
       );
     }
     return;
+  }
+
+  let encryptedMessageText = null;
+  if (messageText) {
+    encryptedMessageText = encryptText(messageText);
+    if (Buffer.byteLength(encryptedMessageText, "utf8") > 4000) {
+      if (!res.headersSent) {
+        res.writeHead(400);
+        return res.end(
+          JSON.stringify({
+            error: "Message exceeds maximum encrypted storage length",
+          }),
+        );
+      }
+      return;
+    }
   }
 
   const forwardedFlag =
@@ -82,7 +99,7 @@ export async function handleSendMessage(req, res) {
     const messageBindVars = {
       chatId,
       senderId,
-      messageText,
+      messageText: encryptedMessageText,
       messageType,
       replyTo,
       isForwarded: forwardedFlag,
@@ -104,8 +121,11 @@ export async function handleSendMessage(req, res) {
       `;
 
       for (const att of attachments) {
-        const filePath = att.url || att.URL || att.filePath || att.FILE_PATH;
-        if (!filePath) continue;
+        const plainFilePath =
+          att.url || att.URL || att.filePath || att.FILE_PATH;
+        if (!plainFilePath) continue;
+
+        const encryptedFilePath = encryptText(plainFilePath);
         const fileName = att.fileName || att.FILE_NAME || null;
         const fileType = att.fileType || att.FILE_TYPE || null;
         const fileSize = att.fileSize || att.FILE_SIZE || null;
@@ -113,7 +133,7 @@ export async function handleSendMessage(req, res) {
         const attBindVars = {
           messageId: newMessageId,
           fileName,
-          filePath,
+          filePath: encryptedFilePath,
           fileType,
           fileSize,
           attId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
@@ -126,7 +146,7 @@ export async function handleSendMessage(req, res) {
           ATTACHMENT_ID: attRes.outBinds.attId[0],
           MESSAGE_ID: newMessageId,
           FILE_NAME: fileName,
-          URL: filePath,
+          URL: plainFilePath,
           FILE_TYPE: fileType,
           FILE_SIZE: fileSize,
         });
@@ -190,9 +210,11 @@ export async function handleSendMessage(req, res) {
         senderInfo.FULL_NAME || senderInfo.USERNAME || "New Message";
       const previewBody =
         messageText?.trim() ||
-        (insertedAttachments.length > 0
-          ? `Sent ${insertedAttachments[0].FILE_NAME || "an attachment"}`
-          : "Sent a message");
+        (messageType === "AUDIO"
+          ? "Sent a voice message"
+          : insertedAttachments.length > 0
+            ? `Sent ${insertedAttachments[0].FILE_NAME || "an attachment"}`
+            : "Sent a message");
 
       const userSockets = getUserSockets();
 
@@ -245,7 +267,7 @@ export async function handleSendMessage(req, res) {
   }
 }
 
-// Fetch message history with cursor pagination, per-user IS_STARRED & delete filtering
+// Fetch message history with cursor pagination, decryption, per-user IS_STARRED & delete filtering
 export async function handleGetMessages(req, res, chatId) {
   const userId = req.user?.userId;
   const parsedUrl = new URL(
@@ -390,12 +412,20 @@ export async function handleGetMessages(req, res, chatId) {
         if (!attachmentMap[att.MESSAGE_ID]) {
           attachmentMap[att.MESSAGE_ID] = [];
         }
-        attachmentMap[att.MESSAGE_ID].push(att);
+        attachmentMap[att.MESSAGE_ID].push({
+          ...att,
+          URL: decryptText(att.URL),
+        });
       });
 
       messages.forEach((m) => {
-        m.ATTACHMENTS =
-          m.DELETED_FOR_ALL === "Y" ? [] : attachmentMap[m.MESSAGE_ID] || [];
+        if (m.DELETED_FOR_ALL === "Y") {
+          m.MESSAGE_TEXT = null;
+          m.ATTACHMENTS = [];
+        } else {
+          m.MESSAGE_TEXT = decryptText(m.MESSAGE_TEXT);
+          m.ATTACHMENTS = attachmentMap[m.MESSAGE_ID] || [];
+        }
       });
     }
 
@@ -445,6 +475,19 @@ export async function handleEditMessage(req, res, messageId) {
     return;
   }
 
+  const encryptedText = encryptText(trimmedText);
+  if (Buffer.byteLength(encryptedText, "utf8") > 4000) {
+    if (!res.headersSent) {
+      res.writeHead(400);
+      return res.end(
+        JSON.stringify({
+          error: "Edited message exceeds maximum encrypted storage length",
+        }),
+      );
+    }
+    return;
+  }
+
   let connection;
   try {
     connection = await getConnection();
@@ -482,7 +525,7 @@ export async function handleEditMessage(req, res, messageId) {
            IS_EDITED = 'Y',
            EDITED_AT = CURRENT_TIMESTAMP
        WHERE MESSAGE_ID = :messageId`,
-      { messageText: trimmedText, messageId: Number(messageId) },
+      { messageText: encryptedText, messageId: Number(messageId) },
     );
 
     await connection.commit();
@@ -715,7 +758,7 @@ export async function handleDeleteMessage(req, res, messageId) {
       return;
     }
 
-    // 1. Fetch attachment paths before deleting rows
+    // 1. Fetch & decrypt attachment paths before deleting rows
     const attRes = await connection.execute(
       `SELECT FILE_PATH FROM ATTACHMENT WHERE MESSAGE_ID = :messageId`,
       { messageId: targetMessageId },
@@ -723,7 +766,7 @@ export async function handleDeleteMessage(req, res, messageId) {
     );
 
     const filePaths = (attRes.rows || [])
-      .map((row) => row.FILE_PATH)
+      .map((row) => decryptText(row.FILE_PATH))
       .filter(Boolean);
 
     // 2. Delete assets from Cloudinary
