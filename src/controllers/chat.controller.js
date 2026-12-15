@@ -1,6 +1,7 @@
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { getIO } from "../socket/socket.js";
+import { decryptText } from "../utils/encryption.js";
 
 // Access or initiate a 1-on-1 DIRECT chat with a contact
 export async function handleCreateOrGetDirectChat(req, res) {
@@ -225,12 +226,16 @@ export async function handleGetUserChats(req, res) {
           row.TITLE ||
           "Unknown User";
 
+      const decryptedLastMessage = row.LAST_MESSAGE_TEXT
+        ? decryptText(row.LAST_MESSAGE_TEXT)
+        : "";
+
       if (search) {
         const haystacks = [
           resolvedName,
           row.OTHER_USERNAME,
           row.OTHER_FULL_NAME,
-          row.LAST_MESSAGE_TEXT,
+          decryptedLastMessage,
         ]
           .filter(Boolean)
           .map((v) => String(v).toLowerCase());
@@ -247,6 +252,7 @@ export async function handleGetUserChats(req, res) {
 
       allFormattedChats.push({
         ...row,
+        LAST_MESSAGE_TEXT: decryptedLastMessage || null,
         CHAT_NAME: resolvedName,
         chatId: row.CHAT_ID,
         chatType: row.CHAT_TYPE,
@@ -257,7 +263,7 @@ export async function handleGetUserChats(req, res) {
         chatName: resolvedName,
         DISPLAY_NAME: resolvedName,
         wallpaper: row.WALLPAPER || null,
-        lastMessage: row.LAST_MESSAGE_TEXT || "",
+        lastMessage: decryptedLastMessage,
         lastMessageTime: row.LAST_MESSAGE_SENT_AT || row.CREATED_AT,
         otherUser: !isGroup
           ? {
@@ -696,8 +702,8 @@ export async function handleGetChatSharedResources(req, res, chatId) {
       )
     `;
 
-    // 1. 10 most recent pictures & videos in reverse chronological order
-    const mediaSql = `
+    // 1. Fetch recent attachments; decrypt FILE_PATH (URL) before separating media vs documents
+    const attachmentsSql = `
       SELECT
         a.ATTACHMENT_ID,
         a.MESSAGE_ID,
@@ -713,17 +719,11 @@ export async function handleGetChatSharedResources(req, res, chatId) {
       JOIN MESSAGE m ON a.MESSAGE_ID = m.MESSAGE_ID
       JOIN USERS u ON m.SENDER_ID = u.USER_ID
       WHERE ${baseVisibilityFilter}
-        AND (
-          m.MESSAGE_TYPE IN ('IMAGE', 'VIDEO')
-          OR LOWER(NVL(a.FILE_TYPE, '')) LIKE 'image/%'
-          OR LOWER(NVL(a.FILE_TYPE, '')) LIKE 'video/%'
-          OR REGEXP_LIKE(NVL(a.FILE_PATH, ''), '\\.(jpg|jpeg|png|gif|webp|heic|mp4|mov|m4v|webm|mkv)(\\?|$)', 'i')
-        )
       ORDER BY m.SENT_AT DESC, m.MESSAGE_ID DESC, a.ATTACHMENT_ID DESC
-      FETCH FIRST 10 ROWS ONLY
+      FETCH FIRST 100 ROWS ONLY
     `;
 
-    // 2. 15 most recent links in reverse chronological order
+    // 2. Fetch recent non-empty text messages; decrypt MESSAGE_TEXT before extracting links
     const linksSql = `
       SELECT
         m.MESSAGE_ID,
@@ -735,57 +735,60 @@ export async function handleGetChatSharedResources(req, res, chatId) {
       JOIN USERS u ON m.SENDER_ID = u.USER_ID
       WHERE ${baseVisibilityFilter}
         AND m.MESSAGE_TEXT IS NOT NULL
-        AND REGEXP_LIKE(m.MESSAGE_TEXT, '(https?://|www\\.)[^\\s]+', 'i')
       ORDER BY m.SENT_AT DESC, m.MESSAGE_ID DESC
-      FETCH FIRST 15 ROWS ONLY
-    `;
-
-    // 3. 10 most recent documents in reverse chronological order
-    const docsSql = `
-      SELECT
-        a.ATTACHMENT_ID,
-        a.MESSAGE_ID,
-        a.FILE_NAME,
-        a.FILE_PATH AS URL,
-        a.FILE_TYPE,
-        a.FILE_SIZE,
-        m.SENT_AT,
-        u.FULL_NAME AS SENDER_FULL_NAME,
-        u.USERNAME AS SENDER_USERNAME
-      FROM ATTACHMENT a
-      JOIN MESSAGE m ON a.MESSAGE_ID = m.MESSAGE_ID
-      JOIN USERS u ON m.SENDER_ID = u.USER_ID
-      WHERE ${baseVisibilityFilter}
-        AND (
-          m.MESSAGE_TYPE = 'DOCUMENT'
-          OR (
-            LOWER(NVL(a.FILE_TYPE, '')) NOT LIKE 'image/%'
-            AND LOWER(NVL(a.FILE_TYPE, '')) NOT LIKE 'video/%'
-            AND NOT REGEXP_LIKE(NVL(a.FILE_PATH, ''), '\\.(jpg|jpeg|png|gif|webp|heic|mp4|mov|m4v|webm|mkv)(\\?|$)', 'i')
-          )
-        )
-      ORDER BY m.SENT_AT DESC, m.MESSAGE_ID DESC, a.ATTACHMENT_ID DESC
-      FETCH FIRST 10 ROWS ONLY
+      FETCH FIRST 250 ROWS ONLY
     `;
 
     const binds = { chatId: Number(chatId), userId: Number(userId) };
-    const [mediaRes, linksRes, docsRes] = await Promise.all([
-      connection.execute(mediaSql, binds, {
+    const [attachmentsRes, linksRes] = await Promise.all([
+      connection.execute(attachmentsSql, binds, {
         outFormat: oracledb.OUT_FORMAT_OBJECT,
       }),
       connection.execute(linksSql, binds, {
         outFormat: oracledb.OUT_FORMAT_OBJECT,
       }),
-      connection.execute(docsSql, binds, {
-        outFormat: oracledb.OUT_FORMAT_OBJECT,
-      }),
     ]);
+
+    const mediaExtRegex =
+      /\.(jpg|jpeg|png|gif|webp|heic|mp4|mov|m4v|webm|mkv)(\?|$)/i;
+    const media = [];
+    const docs = [];
+
+    for (const row of attachmentsRes.rows || []) {
+      const decryptedUrl = row.URL ? decryptText(row.URL) : "";
+      const item = { ...row, URL: decryptedUrl };
+      const msgType = String(row.MESSAGE_TYPE || "").toUpperCase();
+      const fileType = String(row.FILE_TYPE || "").toLowerCase();
+
+      const isMedia =
+        msgType === "IMAGE" ||
+        msgType === "VIDEO" ||
+        fileType.startsWith("image/") ||
+        fileType.startsWith("video/") ||
+        mediaExtRegex.test(decryptedUrl) ||
+        mediaExtRegex.test(String(row.FILE_NAME || ""));
+
+      if (isMedia) {
+        if (media.length < 10) {
+          media.push(item);
+        }
+      } else if (docs.length < 10) {
+        const { MESSAGE_TYPE, ...docItem } = item;
+        docs.push(docItem);
+      }
+
+      if (media.length >= 10 && docs.length >= 10) break;
+    }
 
     const urlRegex = /((?:https?:\/\/|www\.)[^\s<>"')]+)/gi;
     const extractedLinks = [];
 
     for (const row of linksRes.rows || []) {
-      const text = String(row.MESSAGE_TEXT || "");
+      const text = row.MESSAGE_TEXT
+        ? String(decryptText(row.MESSAGE_TEXT))
+        : "";
+      if (!text) continue;
+
       const matches = text.match(urlRegex) || [];
       for (let idx = 0; idx < matches.length; idx += 1) {
         if (extractedLinks.length >= 15) break;
@@ -810,9 +813,9 @@ export async function handleGetChatSharedResources(req, res, chatId) {
       res.writeHead(200);
       return res.end(
         JSON.stringify({
-          media: mediaRes.rows || [],
+          media,
           links: extractedLinks,
-          docs: docsRes.rows || [],
+          docs,
         }),
       );
     }
@@ -821,7 +824,9 @@ export async function handleGetChatSharedResources(req, res, chatId) {
     if (!res.headersSent) {
       res.writeHead(500);
       return res.end(
-        JSON.stringify({ error: "Failed to load shared media, links, and docs" }),
+        JSON.stringify({
+          error: "Failed to load shared media, links, and docs",
+        }),
       );
     }
   } finally {
@@ -904,6 +909,12 @@ export async function handleGetStarredMessages(req, res, chatId) {
       rows = rows.slice(0, limit);
     }
 
+    for (const r of rows) {
+      if (r.MESSAGE_TEXT) {
+        r.MESSAGE_TEXT = decryptText(r.MESSAGE_TEXT);
+      }
+    }
+
     if (rows.length > 0) {
       const messageIds = rows.map((r) => r.MESSAGE_ID);
       const attachmentSql = `
@@ -928,6 +939,9 @@ export async function handleGetStarredMessages(req, res, chatId) {
 
       const attMap = {};
       for (const att of attRes.rows || []) {
+        if (att.URL) {
+          att.URL = decryptText(att.URL);
+        }
         if (!attMap[att.MESSAGE_ID]) attMap[att.MESSAGE_ID] = [];
         attMap[att.MESSAGE_ID].push(att);
       }
