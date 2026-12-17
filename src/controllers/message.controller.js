@@ -4,6 +4,7 @@ import { createAndSendNotification } from "../services/notification.service.js";
 import { getIO, getUserSockets } from "../socket/socket.js";
 import { destroyCloudinaryAssets } from "../utils/cloudinary.delete.js";
 import { decryptText, encryptText } from "../utils/encryption.js";
+import { decodeChatMessageText, isWallpaperNotice, WALLPAPER_CHANGE_TYPE } from "../utils/wallpaperActivity.js";
 
 // Send a new message (supports replyTo, isForwarded & AES-256-GCM at rest)
 export async function handleSendMessage(req, res) {
@@ -21,6 +22,14 @@ export async function handleSendMessage(req, res) {
     if (!res.headersSent) {
       res.writeHead(400);
       return res.end(JSON.stringify({ error: "chatId is required" }));
+    }
+    return;
+  }
+
+  if (String(messageType).trim().toUpperCase() === WALLPAPER_CHANGE_TYPE) {
+    if (!res.headersSent) {
+      res.writeHead(400);
+      return res.end(JSON.stringify({ error: "Reserved message type" }));
     }
     return;
   }
@@ -423,7 +432,8 @@ export async function handleGetMessages(req, res, chatId) {
           m.MESSAGE_TEXT = null;
           m.ATTACHMENTS = [];
         } else {
-          m.MESSAGE_TEXT = decryptText(m.MESSAGE_TEXT);
+          if (isWallpaperNotice(m.MESSAGE_TEXT)) m.MESSAGE_TYPE = WALLPAPER_CHANGE_TYPE;
+          m.MESSAGE_TEXT = decodeChatMessageText(m.MESSAGE_TEXT);
           m.ATTACHMENTS = attachmentMap[m.MESSAGE_ID] || [];
         }
       });
@@ -493,7 +503,7 @@ export async function handleEditMessage(req, res, messageId) {
     connection = await getConnection();
 
     const checkRes = await connection.execute(
-      `SELECT CHAT_ID, SENDER_ID, DELETED_FOR_ALL
+      `SELECT CHAT_ID, SENDER_ID, DELETED_FOR_ALL, MESSAGE_TEXT
        FROM MESSAGE
        WHERE MESSAGE_ID = :messageId`,
       { messageId: Number(messageId) },
@@ -505,6 +515,14 @@ export async function handleEditMessage(req, res, messageId) {
       if (!res.headersSent) {
         res.writeHead(404);
         return res.end(JSON.stringify({ error: "Message not found" }));
+      }
+      return;
+    }
+
+    if (isWallpaperNotice(row.MESSAGE_TEXT)) {
+      if (!res.headersSent) {
+        res.writeHead(403);
+        return res.end(JSON.stringify({ error: "Wallpaper notices cannot be edited" }));
       }
       return;
     }
