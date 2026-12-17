@@ -2,6 +2,15 @@ import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { getIO } from "../socket/socket.js";
 import { decryptText } from "../utils/encryption.js";
+import {
+  decodeChatMessageText,
+  encodeWallpaperNotice,
+  formatWallpaperNotice,
+  isWallpaperNotice,
+  normalizeWallpaper,
+  readStoredWallpaper,
+  WALLPAPER_CHANGE_TYPE,
+} from "../utils/wallpaperActivity.js";
 
 // Access or initiate a 1-on-1 DIRECT chat with a contact
 export async function handleCreateOrGetDirectChat(req, res) {
@@ -227,7 +236,7 @@ export async function handleGetUserChats(req, res) {
           "Unknown User";
 
       const decryptedLastMessage = row.LAST_MESSAGE_TEXT
-        ? decryptText(row.LAST_MESSAGE_TEXT)
+        ? decodeChatMessageText(row.LAST_MESSAGE_TEXT)
         : "";
 
       if (search) {
@@ -785,7 +794,7 @@ export async function handleGetChatSharedResources(req, res, chatId) {
 
     for (const row of linksRes.rows || []) {
       const text = row.MESSAGE_TEXT
-        ? String(decryptText(row.MESSAGE_TEXT))
+        ? String(decodeChatMessageText(row.MESSAGE_TEXT))
         : "";
       if (!text) continue;
 
@@ -911,7 +920,8 @@ export async function handleGetStarredMessages(req, res, chatId) {
 
     for (const r of rows) {
       if (r.MESSAGE_TEXT) {
-        r.MESSAGE_TEXT = decryptText(r.MESSAGE_TEXT);
+        if (isWallpaperNotice(r.MESSAGE_TEXT)) r.MESSAGE_TYPE = WALLPAPER_CHANGE_TYPE;
+        r.MESSAGE_TEXT = decodeChatMessageText(r.MESSAGE_TEXT);
       }
     }
 
@@ -985,9 +995,9 @@ export async function handleGetStarredMessages(req, res, chatId) {
 export async function handleUpdateChatWallpaper(req, res, chatId) {
   const userId = req.user?.userId || req.userId;
   const numericChatId = Number(chatId);
-  const { wallpaper } = req.body || {};
+  const wallpaper = normalizeWallpaper(req.body?.wallpaper);
 
-  if (!numericChatId || !wallpaper || typeof wallpaper !== "object" || !wallpaper.type) {
+  if (!Number.isSafeInteger(numericChatId) || numericChatId <= 0 || !wallpaper) {
     if (!res.headersSent) {
       res.writeHead(400);
       return res.end(JSON.stringify({ error: "Invalid wallpaper payload." }));
@@ -1013,12 +1023,18 @@ export async function handleUpdateChatWallpaper(req, res, chatId) {
     connection = await getConnection();
 
     const memberCheck = await connection.execute(
-      `SELECT 1 FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :userId AND LEFT_AT IS NULL`,
+      `SELECT u.FULL_NAME, u.USERNAME
+       FROM CHAT c
+       JOIN CHAT_MEMBER cm ON cm.CHAT_ID = c.CHAT_ID
+       JOIN USERS u ON u.USER_ID = cm.USER_ID
+       WHERE c.CHAT_ID = :chatId AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
+       FOR UPDATE OF c.WALLPAPER`,
       { chatId: numericChatId, userId: Number(userId) },
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
-    if (!memberCheck.rows || memberCheck.rows.length === 0) {
+    const actor = memberCheck.rows?.[0];
+    if (!actor) {
       if (!res.headersSent) {
         res.writeHead(403);
         return res.end(JSON.stringify({ error: "Not a member of this chat." }));
@@ -1026,19 +1042,59 @@ export async function handleUpdateChatWallpaper(req, res, chatId) {
       return;
     }
 
-    await connection.execute(
-      `UPDATE CHAT SET WALLPAPER = :wallpaper WHERE CHAT_ID = :chatId`,
-      { wallpaper: serializedWallpaper, chatId: numericChatId },
-      { autoCommit: true },
+    const current = await connection.execute(
+      `SELECT WALLPAPER FROM CHAT WHERE CHAT_ID = :chatId`,
+      { chatId: numericChatId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
-
-    try {
-      const io = getIO();
-      io.to(`chat_${numericChatId}`).emit("chat_wallpaper_updated", {
-        chatId: numericChatId,
+    const previousWallpaper = readStoredWallpaper(current.rows[0].WALLPAPER);
+    if (JSON.stringify(previousWallpaper) !== JSON.stringify(wallpaper)) {
+      const messageText = formatWallpaperNotice(
+        actor.FULL_NAME || actor.USERNAME || "A member",
         wallpaper,
-      });
-    } catch {}
+      );
+      const result = await connection.execute(
+        `INSERT INTO MESSAGE (CHAT_ID, SENDER_ID, MESSAGE_TEXT, MESSAGE_TYPE)
+         VALUES (:chatId, :senderId, :messageText, 'TEXT')
+         RETURNING MESSAGE_ID INTO :messageId`,
+        {
+          chatId: numericChatId,
+          senderId: Number(userId),
+          messageText: encodeWallpaperNotice(messageText),
+          messageId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
+        },
+      );
+      const messageId = result.outBinds.messageId[0];
+
+      await connection.execute(
+        `UPDATE CHAT SET WALLPAPER = :wallpaper, LAST_MESSAGE_ID = :messageId
+         WHERE CHAT_ID = :chatId`,
+        { wallpaper: serializedWallpaper, messageId, chatId: numericChatId },
+      );
+      await connection.execute(
+        `INSERT INTO MESSAGE_STATUS (MESSAGE_ID, USER_ID, STATUS)
+         VALUES (:messageId, :senderId, 'SENT')`,
+        { messageId, senderId: Number(userId) },
+      );
+      await connection.commit();
+
+      try {
+        const room = getIO().to(`chat_${numericChatId}`);
+        room.emit("chat_wallpaper_updated", { chatId: numericChatId, wallpaper });
+        room.emit("receive_message", {
+          MESSAGE_ID: messageId,
+          CHAT_ID: numericChatId,
+          SENDER_ID: Number(userId),
+          SENDER_FULL_NAME: actor.FULL_NAME,
+          SENDER_USERNAME: actor.USERNAME,
+          MESSAGE_TEXT: messageText,
+          MESSAGE_TYPE: WALLPAPER_CHANGE_TYPE,
+          SENT_AT: new Date().toISOString(),
+        });
+      } catch (socketError) {
+        console.warn("Wallpaper change broadcast failed:", socketError.message);
+      }
+    }
 
     if (!res.headersSent) {
       res.writeHead(200);

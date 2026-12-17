@@ -60,24 +60,24 @@ export const generateOTP = async (phoneNumber, purpose) => {
 
 // export const generateOTP = async (phoneNumber, purpose) => {
 //   const cleanPhoneNumber = normalizePhoneNumber(phoneNumber);
-//
+
 //   if (!cleanPhoneNumber) {
 //     throw new Error("Phone number is required");
 //   }
-//
+
 //   if (!Object.values(OTP_PURPOSES).includes(purpose)) {
 //     throw new Error("Invalid OTP purpose");
 //   }
-//
+
 //   const otp = Math.floor(100000 + Math.random() * 900000).toString();
-//
+
 //   const otpKey = createOtpKey(cleanPhoneNumber, purpose);
-//
+
 //   otpStore.set(otpKey, {
 //     otp,
 //     expiresAt: Date.now() + OTP_EXPIRY,
 //   });
-//
+
 //   const response = await fetch("http://bulksmsbd.net/api/smsapi", {
 //     method: "POST",
 //     headers: {
@@ -90,14 +90,14 @@ export const generateOTP = async (phoneNumber, purpose) => {
 //       message: `Your Texting App verification code is ${otp}`,
 //     }),
 //   });
-//
+
 //   const data = await response.json();
-//
+
 //   if (!response.ok) {
 //     otpStore.delete(otpKey);
 //     throw new Error("Failed to send OTP");
 //   }
-//
+
 //   return true;
 // };
 

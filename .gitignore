@@ -18,3 +18,4 @@ scripts/
 # Build outputs
 dist/
 build/
+tests/
