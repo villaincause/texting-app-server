@@ -1,5 +1,5 @@
-import { getConnection } from '../config/database.js';
-import { createAndSendNotification } from './notification.service.js';
+import { getConnection } from "../config/database.js";
+import { createAndSendNotification } from "./notification.service.js";
 
 export const startAssignmentReminderScheduler = (io, userSockets) => {
   // Run check every 5 minutes
@@ -15,7 +15,7 @@ export const startAssignmentReminderScheduler = (io, userSockets) => {
          FROM ASSIGNMENT a
          WHERE a.IS_LOCKED = 'N' 
            AND a.DUE_DATE > CURRENT_TIMESTAMP 
-           AND a.DUE_DATE <= CURRENT_TIMESTAMP + INTERVAL '2' DAY`
+           AND a.DUE_DATE <= CURRENT_TIMESTAMP + INTERVAL '2' DAY`,
       );
 
       for (const row of activeAssignments.rows || []) {
@@ -24,22 +24,19 @@ export const startAssignmentReminderScheduler = (io, userSockets) => {
         const chatId = row.CHAT_ID ?? row[2];
         const hoursLeft = row.HOURS_LEFT ?? row[4];
 
-        // Determine trigger window
+        // Trigger windows: 2 days, 1 day, and 1 hour (6-hour reminder removed)
         let intervalKey = null;
-        let timeLabel = '';
+        let timeLabel = "";
 
         if (hoursLeft > 47 && hoursLeft <= 48.1) {
-          intervalKey = '2d';
-          timeLabel = '2 days';
+          intervalKey = "2d";
+          timeLabel = "2 days";
         } else if (hoursLeft > 23 && hoursLeft <= 24.1) {
-          intervalKey = '1d';
-          timeLabel = '1 day';
-        } else if (hoursLeft > 5.8 && hoursLeft <= 6.1) {
-          intervalKey = '6h';
-          timeLabel = '6 hours';
+          intervalKey = "1d";
+          timeLabel = "1 day";
         } else if (hoursLeft > 0.8 && hoursLeft <= 1.1) {
-          intervalKey = '1h';
-          timeLabel = '1 hour';
+          intervalKey = "1h";
+          timeLabel = "1 hour";
         }
 
         if (!intervalKey) continue;
@@ -52,7 +49,7 @@ export const startAssignmentReminderScheduler = (io, userSockets) => {
              AND cm.USER_ID NOT IN (
                SELECT USER_ID FROM ASSIGNMENT_SUBMISSION WHERE ASSIGNMENT_ID = :assignmentId
              )`,
-          { chatId, assignmentId }
+          { chatId, assignmentId },
         );
 
         for (const member of pendingMembers.rows || []) {
@@ -62,32 +59,30 @@ export const startAssignmentReminderScheduler = (io, userSockets) => {
           const alreadySent = await conn.execute(
             `SELECT 1 FROM ASSIGNMENT_REMINDERS_LOG 
              WHERE ASSIGNMENT_ID = :assignmentId AND USER_ID = :userId AND INTERVAL_KEY = :intervalKey`,
-            { assignmentId, userId, intervalKey }
+            { assignmentId, userId, intervalKey },
           );
 
           if (!alreadySent.rows || alreadySent.rows.length === 0) {
-            // Send Notification
             await createAndSendNotification(io, userSockets, {
               userId,
-              type: 'ASSIGNMENT_REMINDER',
-              title: `Assignment Due Warning`,
-              body: `"${title}" is due in ${timeLabel}! Tap to open submission.`,
+              type: "ASSIGNMENT_REMINDER",
+              title: "Assignment Due Reminder",
+              body: `"${title}" is due in ${timeLabel}. Tap to open.`,
               chatId,
-              assignmentId
+              assignmentId,
             });
 
-            // Log dispatched reminder
             await conn.execute(
               `INSERT INTO ASSIGNMENT_REMINDERS_LOG (ASSIGNMENT_ID, USER_ID, INTERVAL_KEY)
                VALUES (:assignmentId, :userId, :intervalKey)`,
               { assignmentId, userId, intervalKey },
-              { autoCommit: true }
+              { autoCommit: true },
             );
           }
         }
       }
     } catch (err) {
-      console.error('Error running reminder scheduler:', err);
+      console.error("Error running reminder scheduler:", err);
     } finally {
       if (conn) await conn.close();
     }

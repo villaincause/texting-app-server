@@ -1,5 +1,7 @@
-import oracledb from 'oracledb';
-import { getConnection } from '../config/database.js';
+import oracledb from "oracledb";
+import { getConnection } from "../config/database.js";
+import { getIO } from "../socket/socket.js";
+import { decryptText } from "../utils/encryption.js";
 
 // Access or initiate a 1-on-1 DIRECT chat with a contact
 export async function handleCreateOrGetDirectChat(req, res) {
@@ -9,7 +11,7 @@ export async function handleCreateOrGetDirectChat(req, res) {
   if (!recipientId) {
     if (!res.headersSent) {
       res.writeHead(400);
-      return res.end(JSON.stringify({ error: 'recipientId is required' }));
+      return res.end(JSON.stringify({ error: "recipientId is required" }));
     }
     return;
   }
@@ -17,7 +19,9 @@ export async function handleCreateOrGetDirectChat(req, res) {
   if (Number(userId) === Number(recipientId)) {
     if (!res.headersSent) {
       res.writeHead(400);
-      return res.end(JSON.stringify({ error: 'Cannot create a direct chat with yourself' }));
+      return res.end(
+        JSON.stringify({ error: "Cannot create a direct chat with yourself" }),
+      );
     }
     return;
   }
@@ -26,7 +30,6 @@ export async function handleCreateOrGetDirectChat(req, res) {
   try {
     connection = await getConnection();
 
-    // 1. Check if a DIRECT chat already exists between these two users
     const findExistingSql = `
       SELECT cm1.CHAT_ID
       FROM CHAT_MEMBER cm1
@@ -40,7 +43,7 @@ export async function handleCreateOrGetDirectChat(req, res) {
     const existingResult = await connection.execute(
       findExistingSql,
       { userId, recipientId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
     if (existingResult.rows.length > 0) {
@@ -52,7 +55,6 @@ export async function handleCreateOrGetDirectChat(req, res) {
       return;
     }
 
-    // 2. If no chat exists, create a new DIRECT chat entry
     const createChatSql = `
       INSERT INTO CHAT (CHAT_TYPE)
       VALUES ('DIRECT')
@@ -60,20 +62,25 @@ export async function handleCreateOrGetDirectChat(req, res) {
     `;
 
     const chatBindVars = {
-      chatId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+      chatId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
     };
 
     const chatResult = await connection.execute(createChatSql, chatBindVars);
     const newChatId = chatResult.outBinds.chatId[0];
 
-    // 3. Add both users to CHAT_MEMBER table
     const addMemberSql = `
       INSERT INTO CHAT_MEMBER (CHAT_ID, USER_ID, ROLE)
       VALUES (:chatId, :memberUserId, 'MEMBER')
     `;
 
-    await connection.execute(addMemberSql, { chatId: newChatId, memberUserId: userId });
-    await connection.execute(addMemberSql, { chatId: newChatId, memberUserId: recipientId });
+    await connection.execute(addMemberSql, {
+      chatId: newChatId,
+      memberUserId: userId,
+    });
+    await connection.execute(addMemberSql, {
+      chatId: newChatId,
+      memberUserId: recipientId,
+    });
 
     await connection.commit();
 
@@ -82,86 +89,181 @@ export async function handleCreateOrGetDirectChat(req, res) {
       return res.end(JSON.stringify({ chatId: newChatId, isNew: true }));
     }
   } catch (err) {
-    console.error('Create Chat Error:', err);
+    console.error("Create Chat Error:", err);
     if (connection) {
-      try { await connection.rollback(); } catch (rErr) {}
+      try {
+        await connection.rollback();
+      } catch {}
     }
     if (!res.headersSent) {
       res.writeHead(500);
-      return res.end(JSON.stringify({ error: 'Failed to create or retrieve chat session' }));
+      return res.end(
+        JSON.stringify({ error: "Failed to create or retrieve chat session" }),
+      );
     }
   } finally {
     if (connection) {
-      try { await connection.close(); } catch (err) {}
+      try {
+        await connection.close();
+      } catch {}
     }
   }
 }
 
-// Get all active chats for the logged-in user with latest message preview
+// Get active chats for the logged-in user (20 per page + search + GROUP_METADATA + WALLPAPER)
 export async function handleGetUserChats(req, res) {
   const userId = req.user?.userId || req.userId;
+  const parsedUrl = new URL(
+    req.url,
+    `http://${req.headers.host || "localhost"}`,
+  );
+  const limit = Math.min(
+    Math.max(parseInt(parsedUrl.searchParams.get("limit"), 10) || 20, 1),
+    50,
+  );
+  const offset = Math.max(
+    parseInt(parsedUrl.searchParams.get("offset"), 10) || 0,
+    0,
+  );
+  const search = (parsedUrl.searchParams.get("search") || "")
+    .trim()
+    .toLowerCase();
 
   let connection;
   try {
     connection = await getConnection();
 
-    const sql = `
+    const primarySql = `
       SELECT 
         c.CHAT_ID,
         c.CHAT_TYPE,
         c.TITLE,
+        c.WALLPAPER,
         c.CREATED_AT,
-        m.MESSAGE_ID AS LAST_MESSAGE_ID,
-        m.MESSAGE_TEXT AS LAST_MESSAGE_TEXT,
-        m.MESSAGE_TYPE AS LAST_MESSAGE_TYPE,
-        m.SENT_AT AS LAST_MESSAGE_SENT_AT,
-        m.SENDER_ID AS LAST_MESSAGE_SENDER_ID,
+        gm.GROUP_TYPE,
+        gm.DESCRIPTION AS GROUP_DESCRIPTION,
+        lm.MESSAGE_ID AS LAST_MESSAGE_ID,
+        lm.MESSAGE_TEXT AS LAST_MESSAGE_TEXT,
+        lm.MESSAGE_TYPE AS LAST_MESSAGE_TYPE,
+        lm.SENT_AT AS LAST_MESSAGE_SENT_AT,
+        lm.SENDER_ID AS LAST_MESSAGE_SENDER_ID,
         u.USER_ID AS OTHER_USER_ID,
         u.USERNAME AS OTHER_USERNAME,
         u.FULL_NAME AS OTHER_FULL_NAME,
         u.PROFILE_PICTURE AS OTHER_PROFILE_PICTURE,
         u.IS_ONLINE AS OTHER_IS_ONLINE,
-        u.LAST_SEEN AS OTHER_LAST_SEEN,
-        CASE 
-          WHEN c.CHAT_TYPE = 'GROUP' THEN COALESCE(c.TITLE, 'Group Chat')
-          ELSE COALESCE(cnt.SAVED_NAME, u.FULL_NAME, u.USERNAME, 'Unknown User')
-        END AS CHAT_NAME
+        u.LAST_SEEN AS OTHER_LAST_SEEN
       FROM CHAT c
       JOIN CHAT_MEMBER cm ON c.CHAT_ID = cm.CHAT_ID
-      LEFT JOIN MESSAGE m ON c.LAST_MESSAGE_ID = m.MESSAGE_ID
-      LEFT JOIN CHAT_MEMBER cm2 ON c.CHAT_ID = cm2.CHAT_ID AND cm2.USER_ID != :userId AND c.CHAT_TYPE = 'DIRECT'
+      LEFT JOIN GROUP_METADATA gm ON c.CHAT_ID = gm.CHAT_ID
+      LEFT JOIN (
+        SELECT 
+          CHAT_ID,
+          MESSAGE_ID,
+          MESSAGE_TEXT,
+          MESSAGE_TYPE,
+          SENT_AT,
+          SENDER_ID,
+          ROW_NUMBER() OVER (PARTITION BY CHAT_ID ORDER BY SENT_AT DESC, MESSAGE_ID DESC) AS RN
+        FROM MESSAGE
+      ) lm ON lm.CHAT_ID = c.CHAT_ID AND lm.RN = 1
+      LEFT JOIN CHAT_MEMBER cm2 
+        ON c.CHAT_ID = cm2.CHAT_ID 
+        AND cm2.USER_ID != :userId 
+        AND c.CHAT_TYPE = 'DIRECT'
       LEFT JOIN USERS u ON cm2.USER_ID = u.USER_ID
-      LEFT JOIN CONTACTS cnt ON cnt.USER_ID = :userId AND cnt.CONTACT_USER_ID = u.USER_ID
       WHERE cm.USER_ID = :userId
-      ORDER BY NVL(m.SENT_AT, c.CREATED_AT) DESC
+      ORDER BY NVL(lm.SENT_AT, c.CREATED_AT) DESC
     `;
 
     const result = await connection.execute(
-      sql,
+      primarySql,
       { userId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+      {
+        outFormat: oracledb.OUT_FORMAT_OBJECT,
+        fetchInfo: {
+          LAST_MESSAGE_TEXT: { type: oracledb.STRING },
+        },
+      },
     );
 
-    // Map formatted rows so client frontends get intuitive camelCase & upper-case properties
-    const formattedChats = (result.rows || []).map((row) => {
-      const isGroup = row.CHAT_TYPE === 'GROUP';
-      const resolvedName =
-        row.CHAT_NAME ||
-        row.TITLE ||
-        row.OTHER_FULL_NAME ||
-        row.OTHER_USERNAME ||
-        (isGroup ? 'Group Chat' : 'Unknown');
+    const savedNamesByContactId = new Map();
+    try {
+      const contactsResult = await connection.execute(
+        `SELECT CONTACT_USER_ID, SAVED_NAME FROM CONTACTS WHERE USER_ID = :userId`,
+        { userId },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+      );
+      for (const cRow of contactsResult.rows || []) {
+        if (cRow.CONTACT_USER_ID != null && cRow.SAVED_NAME) {
+          savedNamesByContactId.set(
+            String(cRow.CONTACT_USER_ID),
+            cRow.SAVED_NAME,
+          );
+        }
+      }
+    } catch {}
 
-      return {
+    const seenChatIds = new Set();
+    const allFormattedChats = [];
+
+    for (const row of result.rows || []) {
+      const chatKey = String(row.CHAT_ID);
+      if (seenChatIds.has(chatKey)) continue;
+      seenChatIds.add(chatKey);
+
+      const isGroup = row.CHAT_TYPE === "GROUP";
+      const savedContactName =
+        !isGroup && row.OTHER_USER_ID != null
+          ? savedNamesByContactId.get(String(row.OTHER_USER_ID))
+          : null;
+
+      const resolvedName = isGroup
+        ? row.TITLE || "Group Chat"
+        : savedContactName ||
+          row.OTHER_FULL_NAME ||
+          row.OTHER_USERNAME ||
+          row.TITLE ||
+          "Unknown User";
+
+      const decryptedLastMessage = row.LAST_MESSAGE_TEXT
+        ? decryptText(row.LAST_MESSAGE_TEXT)
+        : "";
+
+      if (search) {
+        const haystacks = [
+          resolvedName,
+          row.OTHER_USERNAME,
+          row.OTHER_FULL_NAME,
+          decryptedLastMessage,
+        ]
+          .filter(Boolean)
+          .map((v) => String(v).toLowerCase());
+
+        if (!haystacks.some((h) => h.includes(search))) {
+          continue;
+        }
+      }
+
+      const isOtherOnline =
+        row.OTHER_IS_ONLINE === "Y" ||
+        row.OTHER_IS_ONLINE === 1 ||
+        row.OTHER_IS_ONLINE === true;
+
+      allFormattedChats.push({
         ...row,
+        LAST_MESSAGE_TEXT: decryptedLastMessage || null,
+        CHAT_NAME: resolvedName,
         chatId: row.CHAT_ID,
         chatType: row.CHAT_TYPE,
+        groupType: isGroup ? row.GROUP_TYPE || "WORK" : null,
         isGroup,
         name: resolvedName,
         title: resolvedName,
         chatName: resolvedName,
         DISPLAY_NAME: resolvedName,
-        lastMessage: row.LAST_MESSAGE_TEXT || '',
+        wallpaper: row.WALLPAPER || null,
+        lastMessage: decryptedLastMessage,
         lastMessageTime: row.LAST_MESSAGE_SENT_AT || row.CREATED_AT,
         otherUser: !isGroup
           ? {
@@ -169,26 +271,43 @@ export async function handleGetUserChats(req, res) {
               username: row.OTHER_USERNAME,
               fullName: row.OTHER_FULL_NAME,
               profilePicture: row.OTHER_PROFILE_PICTURE || null,
-              isOnline: Boolean(row.OTHER_IS_ONLINE),
-              lastSeen: row.OTHER_LAST_SEEN
+              isOnline: isOtherOnline,
+              lastSeen: row.OTHER_LAST_SEEN,
             }
-          : null
-      };
-    });
+          : null,
+      });
+    }
+
+    const pagedChats = allFormattedChats.slice(offset, offset + limit);
+    const hasMore = offset + limit < allFormattedChats.length;
 
     if (!res.headersSent) {
       res.writeHead(200);
-      return res.end(JSON.stringify({ chats: formattedChats }));
+      return res.end(
+        JSON.stringify({
+          chats: pagedChats,
+          limit,
+          offset,
+          hasMore,
+          total: allFormattedChats.length,
+        }),
+      );
     }
   } catch (err) {
-    console.error('Fetch Chats Error:', err);
+    console.error(
+      "Fetch Chats Error:",
+      err?.errorNum || "",
+      err?.message || err,
+    );
     if (!res.headersSent) {
       res.writeHead(500);
-      return res.end(JSON.stringify({ error: 'Failed to fetch user chats' }));
+      return res.end(JSON.stringify({ error: "Failed to fetch user chats" }));
     }
   } finally {
     if (connection) {
-      try { await connection.close(); } catch (err) {}
+      try {
+        await connection.close();
+      } catch {}
     }
   }
 }
@@ -198,7 +317,7 @@ export async function handleGetGroupMembers(req, res, chatId) {
   if (!chatId) {
     if (!res.headersSent) {
       res.writeHead(400);
-      return res.end(JSON.stringify({ error: 'chatId is required' }));
+      return res.end(JSON.stringify({ error: "chatId is required" }));
     }
     return;
   }
@@ -221,13 +340,13 @@ export async function handleGetGroupMembers(req, res, chatId) {
       FROM CHAT_MEMBER cm
       JOIN USERS u ON cm.USER_ID = u.USER_ID
       WHERE cm.CHAT_ID = :chatId
-      ORDER BY CASE WHEN cm.ROLE = 'ADMIN' THEN 1 ELSE 2 END, u.FULL_NAME ASC
+      ORDER BY CASE WHEN cm.ROLE IN ('OWNER', 'ADMIN') THEN 1 ELSE 2 END, u.FULL_NAME ASC
     `;
 
     const result = await connection.execute(
       sql,
       { chatId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
     const members = result.rows.map((m) => ({
@@ -236,9 +355,9 @@ export async function handleGetGroupMembers(req, res, chatId) {
       fullName: m.FULL_NAME,
       phoneNumber: m.PHONE_NUMBER,
       profilePicture: m.PROFILE_PICTURE || null,
-      isOnline: Boolean(m.IS_ONLINE),
+      isOnline: m.IS_ONLINE === "Y" || Boolean(m.IS_ONLINE),
       role: m.ROLE,
-      joinedAt: m.JOINED_AT
+      joinedAt: m.JOINED_AT,
     }));
 
     if (!res.headersSent) {
@@ -246,34 +365,50 @@ export async function handleGetGroupMembers(req, res, chatId) {
       return res.end(JSON.stringify({ members }));
     }
   } catch (err) {
-    console.error('Get Group Members Error:', err);
+    console.error("Get Group Members Error:", err);
     if (!res.headersSent) {
       res.writeHead(500);
-      return res.end(JSON.stringify({ error: 'Failed to fetch group members' }));
+      return res.end(
+        JSON.stringify({ error: "Failed to fetch group members" }),
+      );
     }
   } finally {
     if (connection) {
-      try { await connection.close(); } catch (err) {}
+      try {
+        await connection.close();
+      } catch {}
     }
   }
 }
 
-// Add Member(s) to a Group Chat (supports single targetUserId or memberIds array)
+// Add Member(s) to a Group Chat (Restricted to requester's saved CONTACTS)
 export async function handleAddGroupMember(req, res, chatId) {
   const currentUserId = req.user?.userId || req.userId;
   const { targetUserId, memberIds, role } = req.body || {};
 
-  // Extract array or single ID
-  const targetIds = memberIds && Array.isArray(memberIds)
-    ? memberIds
-    : targetUserId
-    ? [targetUserId]
-    : [];
+  const rawTargetIds =
+    memberIds && Array.isArray(memberIds)
+      ? memberIds
+      : targetUserId
+        ? [targetUserId]
+        : [];
+
+  const targetIds = [
+    ...new Set(
+      rawTargetIds
+        .map((id) => Number(id))
+        .filter((id) => Number.isFinite(id) && id !== Number(currentUserId)),
+    ),
+  ];
 
   if (!chatId || targetIds.length === 0) {
     if (!res.headersSent) {
       res.writeHead(400);
-      return res.end(JSON.stringify({ error: 'chatId and targetUserId (or memberIds) are required' }));
+      return res.end(
+        JSON.stringify({
+          error: "chatId and targetUserId (or memberIds) are required",
+        }),
+      );
     }
     return;
   }
@@ -282,7 +417,6 @@ export async function handleAddGroupMember(req, res, chatId) {
   try {
     connection = await getConnection();
 
-    // 1. Verify that the requesting user is a member of this chat
     const checkAuthSql = `
       SELECT ROLE 
       FROM CHAT_MEMBER 
@@ -290,24 +424,57 @@ export async function handleAddGroupMember(req, res, chatId) {
     `;
     const authResult = await connection.execute(
       checkAuthSql,
-      { chatId, currentUserId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+      { chatId: Number(chatId), currentUserId: Number(currentUserId) },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
     if (!authResult.rows || authResult.rows.length === 0) {
       if (!res.headersSent) {
         res.writeHead(403);
-        return res.end(JSON.stringify({ error: 'Not authorized to modify this chat' }));
+        return res.end(
+          JSON.stringify({ error: "Not authorized to modify this chat" }),
+        );
       }
       return;
     }
 
-    // 2. Insert new member(s) safely ignoring already added users
+    // Verify every target user is in the requester's saved CONTACTS
+    const contactsResult = await connection.execute(
+      `SELECT CONTACT_USER_ID FROM CONTACTS WHERE USER_ID = :currentUserId`,
+      { currentUserId: Number(currentUserId) },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    const allowedContactIds = new Set(
+      (contactsResult.rows || []).map((r) => Number(r.CONTACT_USER_ID)),
+    );
+
+    const hasUnauthorizedTarget = targetIds.some(
+      (uid) => !allowedContactIds.has(uid),
+    );
+
+    if (hasUnauthorizedTarget) {
+      if (!res.headersSent) {
+        res.writeHead(403);
+        return res.end(
+          JSON.stringify({
+            error: "You can only add people from your saved contacts",
+          }),
+        );
+      }
+      return;
+    }
+
     const insertSql = `
       INSERT INTO CHAT_MEMBER (CHAT_ID, USER_ID, ROLE, JOINED_AT)
       SELECT :chatId, :targetUserId, :role, SYSDATE
       FROM DUAL
-      WHERE NOT EXISTS (
+      WHERE EXISTS (
+        SELECT 1
+        FROM CONTACTS
+        WHERE USER_ID = :currentUserId AND CONTACT_USER_ID = :targetUserId
+      )
+      AND NOT EXISTS (
         SELECT 1 
         FROM CHAT_MEMBER 
         WHERE CHAT_ID = :chatId AND USER_ID = :targetUserId
@@ -315,13 +482,14 @@ export async function handleAddGroupMember(req, res, chatId) {
     `;
 
     let totalInserted = 0;
-    const assignedRole = role || 'MEMBER';
+    const assignedRole = role || "MEMBER";
 
     for (const uid of targetIds) {
       const result = await connection.execute(insertSql, {
-        chatId,
+        chatId: Number(chatId),
+        currentUserId: Number(currentUserId),
         targetUserId: uid,
-        role: assignedRole
+        role: assignedRole,
       });
       totalInserted += result.rowsAffected;
     }
@@ -331,27 +499,564 @@ export async function handleAddGroupMember(req, res, chatId) {
     if (totalInserted === 0) {
       if (!res.headersSent) {
         res.writeHead(400);
-        return res.end(JSON.stringify({ error: 'Selected user(s) are already members of this chat' }));
+        return res.end(
+          JSON.stringify({
+            error: "Selected user(s) are already members of this chat",
+          }),
+        );
       }
       return;
     }
 
     if (!res.headersSent) {
       res.writeHead(201);
-      return res.end(JSON.stringify({ message: `${totalInserted} member(s) added successfully` }));
+      return res.end(
+        JSON.stringify({
+          message: `${totalInserted} member(s) added successfully`,
+        }),
+      );
     }
   } catch (err) {
-    console.error('Add Group Member Error:', err);
+    console.error("Add Group Member Error:", err);
     if (connection) {
-      try { await connection.rollback(); } catch (rErr) {}
+      try {
+        await connection.rollback();
+      } catch {}
     }
     if (!res.headersSent) {
       res.writeHead(500);
-      return res.end(JSON.stringify({ error: 'Failed to add member(s) to group' }));
+      return res.end(
+        JSON.stringify({ error: "Failed to add member(s) to group" }),
+      );
     }
   } finally {
     if (connection) {
-      try { await connection.close(); } catch (err) {}
+      try {
+        await connection.close();
+      } catch {}
+    }
+  }
+}
+
+// POST /api/chats/:chatId/leave or DELETE /api/chats/:chatId/members/me
+// Removes the current user from the group and transfers OWNER role if needed
+export async function handleLeaveGroup(req, res, chatId) {
+  const userId = req.user?.userId || req.userId;
+  const numericChatId = Number(chatId);
+  const numericUserId = Number(userId);
+
+  if (!Number.isFinite(numericChatId) || !Number.isFinite(numericUserId)) {
+    if (!res.headersSent) {
+      res.writeHead(400);
+      return res.end(JSON.stringify({ error: "Invalid chatId or userId" }));
+    }
+    return;
+  }
+
+  let connection;
+  try {
+    connection = await getConnection();
+
+    // Verify chat exists and is a GROUP
+    const chatRes = await connection.execute(
+      `SELECT CHAT_TYPE FROM CHAT WHERE CHAT_ID = :chatId`,
+      { chatId: numericChatId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    if (!chatRes.rows || chatRes.rows.length === 0) {
+      if (!res.headersSent) {
+        res.writeHead(404);
+        return res.end(JSON.stringify({ error: "Group not found" }));
+      }
+      return;
+    }
+
+    if (chatRes.rows[0].CHAT_TYPE !== "GROUP") {
+      if (!res.headersSent) {
+        res.writeHead(400);
+        return res.end(
+          JSON.stringify({ error: "You can only exit group chats" }),
+        );
+      }
+      return;
+    }
+
+    // Verify requester is currently in CHAT_MEMBER
+    const memberRes = await connection.execute(
+      `SELECT ROLE FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :userId`,
+      { chatId: numericChatId, userId: numericUserId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    if (!memberRes.rows || memberRes.rows.length === 0) {
+      if (!res.headersSent) {
+        res.writeHead(403);
+        return res.end(
+          JSON.stringify({ error: "You are not a member of this group" }),
+        );
+      }
+      return;
+    }
+
+    // Remove the user from CHAT_MEMBER
+    await connection.execute(
+      `DELETE FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :userId`,
+      { chatId: numericChatId, userId: numericUserId },
+      { autoCommit: false },
+    );
+
+    // Check remaining members; promote an ADMIN or oldest MEMBER to OWNER if no OWNER remains
+    const remainingRes = await connection.execute(
+      `SELECT USER_ID, ROLE
+       FROM CHAT_MEMBER
+       WHERE CHAT_ID = :chatId
+       ORDER BY CASE ROLE WHEN 'OWNER' THEN 1 WHEN 'ADMIN' THEN 2 ELSE 3 END, JOINED_AT ASC, USER_ID ASC`,
+      { chatId: numericChatId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    const remainingMembers = remainingRes.rows || [];
+    if (remainingMembers.length > 0) {
+      const hasOwner = remainingMembers.some((m) => m.ROLE === "OWNER");
+      if (!hasOwner) {
+        await connection.execute(
+          `UPDATE CHAT_MEMBER SET ROLE = 'OWNER' WHERE CHAT_ID = :chatId AND USER_ID = :newOwnerId`,
+          {
+            chatId: numericChatId,
+            newOwnerId: Number(remainingMembers[0].USER_ID),
+          },
+          { autoCommit: false },
+        );
+      }
+    }
+
+    await connection.commit();
+
+    try {
+      const io = getIO();
+      io.to(`chat_${numericChatId}`).emit("group_member_left", {
+        chatId: numericChatId,
+        userId: numericUserId,
+      });
+    } catch {}
+
+    if (!res.headersSent) {
+      res.writeHead(200);
+      return res.end(
+        JSON.stringify({
+          success: true,
+          message: "Exited group successfully",
+          chatId: numericChatId,
+        }),
+      );
+    }
+  } catch (err) {
+    console.error("Leave Group Error:", err);
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch {}
+    }
+    if (!res.headersSent) {
+      res.writeHead(500);
+      return res.end(JSON.stringify({ error: "Failed to exit group" }));
+    }
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch {}
+    }
+  }
+}
+
+// GET /api/chats/:chatId/shared-resources
+// Returns 10 recent media (images/videos), 15 recent links, and 10 recent documents in order
+export async function handleGetChatSharedResources(req, res, chatId) {
+  const userId = req.user?.userId || req.userId;
+
+  let connection;
+  try {
+    connection = await getConnection();
+
+    const memberRes = await connection.execute(
+      `SELECT 1 FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :userId`,
+      { chatId: Number(chatId), userId: Number(userId) },
+    );
+
+    if (memberRes.rows.length === 0) {
+      if (!res.headersSent) {
+        res.writeHead(403);
+        return res.end(JSON.stringify({ error: "Access denied" }));
+      }
+      return;
+    }
+
+    const baseVisibilityFilter = `
+      m.CHAT_ID = :chatId
+      AND m.DELETED_FOR_ALL = 'N'
+      AND NOT EXISTS (
+        SELECT 1 FROM MESSAGE_DELETE md
+        WHERE md.MESSAGE_ID = m.MESSAGE_ID AND md.USER_ID = :userId
+      )
+    `;
+
+    // 1. Fetch recent attachments; decrypt FILE_PATH (URL) before separating media vs documents
+    const attachmentsSql = `
+      SELECT
+        a.ATTACHMENT_ID,
+        a.MESSAGE_ID,
+        a.FILE_NAME,
+        a.FILE_PATH AS URL,
+        a.FILE_TYPE,
+        a.FILE_SIZE,
+        m.MESSAGE_TYPE,
+        m.SENT_AT,
+        u.FULL_NAME AS SENDER_FULL_NAME,
+        u.USERNAME AS SENDER_USERNAME
+      FROM ATTACHMENT a
+      JOIN MESSAGE m ON a.MESSAGE_ID = m.MESSAGE_ID
+      JOIN USERS u ON m.SENDER_ID = u.USER_ID
+      WHERE ${baseVisibilityFilter}
+      ORDER BY m.SENT_AT DESC, m.MESSAGE_ID DESC, a.ATTACHMENT_ID DESC
+      FETCH FIRST 100 ROWS ONLY
+    `;
+
+    // 2. Fetch recent non-empty text messages; decrypt MESSAGE_TEXT before extracting links
+    const linksSql = `
+      SELECT
+        m.MESSAGE_ID,
+        m.MESSAGE_TEXT,
+        m.SENT_AT,
+        u.FULL_NAME AS SENDER_FULL_NAME,
+        u.USERNAME AS SENDER_USERNAME
+      FROM MESSAGE m
+      JOIN USERS u ON m.SENDER_ID = u.USER_ID
+      WHERE ${baseVisibilityFilter}
+        AND m.MESSAGE_TEXT IS NOT NULL
+      ORDER BY m.SENT_AT DESC, m.MESSAGE_ID DESC
+      FETCH FIRST 250 ROWS ONLY
+    `;
+
+    const binds = { chatId: Number(chatId), userId: Number(userId) };
+    const [attachmentsRes, linksRes] = await Promise.all([
+      connection.execute(attachmentsSql, binds, {
+        outFormat: oracledb.OUT_FORMAT_OBJECT,
+      }),
+      connection.execute(linksSql, binds, {
+        outFormat: oracledb.OUT_FORMAT_OBJECT,
+      }),
+    ]);
+
+    const mediaExtRegex =
+      /\.(jpg|jpeg|png|gif|webp|heic|mp4|mov|m4v|webm|mkv)(\?|$)/i;
+    const media = [];
+    const docs = [];
+
+    for (const row of attachmentsRes.rows || []) {
+      const decryptedUrl = row.URL ? decryptText(row.URL) : "";
+      const item = { ...row, URL: decryptedUrl };
+      const msgType = String(row.MESSAGE_TYPE || "").toUpperCase();
+      const fileType = String(row.FILE_TYPE || "").toLowerCase();
+
+      const isMedia =
+        msgType === "IMAGE" ||
+        msgType === "VIDEO" ||
+        fileType.startsWith("image/") ||
+        fileType.startsWith("video/") ||
+        mediaExtRegex.test(decryptedUrl) ||
+        mediaExtRegex.test(String(row.FILE_NAME || ""));
+
+      if (isMedia) {
+        if (media.length < 10) {
+          media.push(item);
+        }
+      } else if (docs.length < 10) {
+        const { MESSAGE_TYPE, ...docItem } = item;
+        docs.push(docItem);
+      }
+
+      if (media.length >= 10 && docs.length >= 10) break;
+    }
+
+    const urlRegex = /((?:https?:\/\/|www\.)[^\s<>"')]+)/gi;
+    const extractedLinks = [];
+
+    for (const row of linksRes.rows || []) {
+      const text = row.MESSAGE_TEXT
+        ? String(decryptText(row.MESSAGE_TEXT))
+        : "";
+      if (!text) continue;
+
+      const matches = text.match(urlRegex) || [];
+      for (let idx = 0; idx < matches.length; idx += 1) {
+        if (extractedLinks.length >= 15) break;
+        const rawUrl = matches[idx];
+        const normalizedUrl = /^https?:\/\//i.test(rawUrl)
+          ? rawUrl
+          : `https://${rawUrl}`;
+        extractedLinks.push({
+          id: `${row.MESSAGE_ID}-${idx}`,
+          messageId: row.MESSAGE_ID,
+          url: normalizedUrl,
+          displayUrl: rawUrl,
+          contextText: text,
+          senderName: row.SENDER_FULL_NAME || row.SENDER_USERNAME || "User",
+          sentAt: row.SENT_AT,
+        });
+      }
+      if (extractedLinks.length >= 15) break;
+    }
+
+    if (!res.headersSent) {
+      res.writeHead(200);
+      return res.end(
+        JSON.stringify({
+          media,
+          links: extractedLinks,
+          docs,
+        }),
+      );
+    }
+  } catch (err) {
+    console.error("Shared Resources Error:", err);
+    if (!res.headersSent) {
+      res.writeHead(500);
+      return res.end(
+        JSON.stringify({
+          error: "Failed to load shared media, links, and docs",
+        }),
+      );
+    }
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch {}
+    }
+  }
+}
+
+// GET /api/chats/:chatId/starred?limit=10&beforeStarId=...
+// Returns 10 starred messages at a time for the logged-in user in this chat
+export async function handleGetStarredMessages(req, res, chatId) {
+  const userId = req.user?.userId || req.userId;
+  const parsedUrl = new URL(
+    req.url,
+    `http://${req.headers.host || "localhost"}`,
+  );
+  const limit = Math.min(
+    Math.max(parseInt(parsedUrl.searchParams.get("limit"), 10) || 10, 1),
+    30,
+  );
+  const beforeStarId = parsedUrl.searchParams.get("beforeStarId")
+    ? Number(parsedUrl.searchParams.get("beforeStarId"))
+    : null;
+
+  let connection;
+  try {
+    connection = await getConnection();
+
+    const fetchLimit = limit + 1;
+    const binds = {
+      userId: Number(userId),
+      chatId: Number(chatId),
+      fetchLimit,
+    };
+
+    let cursorClause = "";
+    if (beforeStarId) {
+      cursorClause = "AND sm.STAR_ID < :beforeStarId";
+      binds.beforeStarId = beforeStarId;
+    }
+
+    const sql = `
+      SELECT
+        sm.STAR_ID,
+        sm.STARRED_AT,
+        m.MESSAGE_ID,
+        m.CHAT_ID,
+        m.SENDER_ID,
+        u.USERNAME AS SENDER_USERNAME,
+        u.FULL_NAME AS SENDER_FULL_NAME,
+        u.PROFILE_PICTURE AS SENDER_PROFILE_PICTURE,
+        m.MESSAGE_TEXT,
+        m.MESSAGE_TYPE,
+        m.REPLY_TO,
+        m.IS_FORWARDED,
+        m.IS_EDITED,
+        m.SENT_AT,
+        'Y' AS IS_STARRED
+      FROM STARRED_MESSAGE sm
+      JOIN MESSAGE m ON sm.MESSAGE_ID = m.MESSAGE_ID
+      JOIN USERS u ON m.SENDER_ID = u.USER_ID
+      WHERE sm.USER_ID = :userId
+        AND sm.CHAT_ID = :chatId
+        AND m.DELETED_FOR_ALL = 'N'
+        ${cursorClause}
+      ORDER BY sm.STAR_ID DESC
+      FETCH FIRST :fetchLimit ROWS ONLY
+    `;
+
+    const result = await connection.execute(sql, binds, {
+      outFormat: oracledb.OUT_FORMAT_OBJECT,
+    });
+
+    let rows = result.rows || [];
+    const hasMore = rows.length > limit;
+    if (hasMore) {
+      rows = rows.slice(0, limit);
+    }
+
+    for (const r of rows) {
+      if (r.MESSAGE_TEXT) {
+        r.MESSAGE_TEXT = decryptText(r.MESSAGE_TEXT);
+      }
+    }
+
+    if (rows.length > 0) {
+      const messageIds = rows.map((r) => r.MESSAGE_ID);
+      const attachmentSql = `
+        SELECT
+          ATTACHMENT_ID,
+          MESSAGE_ID,
+          FILE_NAME,
+          FILE_PATH AS URL,
+          FILE_TYPE,
+          FILE_SIZE
+        FROM ATTACHMENT
+        WHERE MESSAGE_ID IN (${messageIds.map((_, i) => `:id${i}`).join(",")})
+      `;
+      const attBinds = {};
+      messageIds.forEach((id, i) => {
+        attBinds[`id${i}`] = id;
+      });
+
+      const attRes = await connection.execute(attachmentSql, attBinds, {
+        outFormat: oracledb.OUT_FORMAT_OBJECT,
+      });
+
+      const attMap = {};
+      for (const att of attRes.rows || []) {
+        if (att.URL) {
+          att.URL = decryptText(att.URL);
+        }
+        if (!attMap[att.MESSAGE_ID]) attMap[att.MESSAGE_ID] = [];
+        attMap[att.MESSAGE_ID].push(att);
+      }
+
+      rows.forEach((r) => {
+        r.ATTACHMENTS = attMap[r.MESSAGE_ID] || [];
+      });
+    }
+
+    const nextCursor =
+      rows.length > 0 ? rows[rows.length - 1].STAR_ID : null;
+
+    if (!res.headersSent) {
+      res.writeHead(200);
+      return res.end(
+        JSON.stringify({
+          messages: rows,
+          hasMore,
+          nextCursor,
+        }),
+      );
+    }
+  } catch (err) {
+    console.error("Get Starred Messages Error:", err);
+    if (!res.headersSent) {
+      res.writeHead(500);
+      return res.end(
+        JSON.stringify({ error: "Failed to load starred messages" }),
+      );
+    }
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch {}
+    }
+  }
+}
+
+// PUT / PATCH / POST /api/chats/:chatId/wallpaper
+export async function handleUpdateChatWallpaper(req, res, chatId) {
+  const userId = req.user?.userId || req.userId;
+  const numericChatId = Number(chatId);
+  const { wallpaper } = req.body || {};
+
+  if (!numericChatId || !wallpaper || typeof wallpaper !== "object" || !wallpaper.type) {
+    if (!res.headersSent) {
+      res.writeHead(400);
+      return res.end(JSON.stringify({ error: "Invalid wallpaper payload." }));
+    }
+    return;
+  }
+
+  const serializedWallpaper =
+    wallpaper.type === "default" ? null : JSON.stringify(wallpaper);
+
+  if (serializedWallpaper && serializedWallpaper.length > 1000) {
+    if (!res.headersSent) {
+      res.writeHead(400);
+      return res.end(
+        JSON.stringify({ error: "Wallpaper configuration is too long." }),
+      );
+    }
+    return;
+  }
+
+  let connection;
+  try {
+    connection = await getConnection();
+
+    const memberCheck = await connection.execute(
+      `SELECT 1 FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :userId AND LEFT_AT IS NULL`,
+      { chatId: numericChatId, userId: Number(userId) },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    if (!memberCheck.rows || memberCheck.rows.length === 0) {
+      if (!res.headersSent) {
+        res.writeHead(403);
+        return res.end(JSON.stringify({ error: "Not a member of this chat." }));
+      }
+      return;
+    }
+
+    await connection.execute(
+      `UPDATE CHAT SET WALLPAPER = :wallpaper WHERE CHAT_ID = :chatId`,
+      { wallpaper: serializedWallpaper, chatId: numericChatId },
+      { autoCommit: true },
+    );
+
+    try {
+      const io = getIO();
+      io.to(`chat_${numericChatId}`).emit("chat_wallpaper_updated", {
+        chatId: numericChatId,
+        wallpaper,
+      });
+    } catch {}
+
+    if (!res.headersSent) {
+      res.writeHead(200);
+      return res.end(JSON.stringify({ success: true, wallpaper }));
+    }
+  } catch (err) {
+    console.error("Update wallpaper error:", err);
+    if (!res.headersSent) {
+      res.writeHead(500);
+      return res.end(
+        JSON.stringify({ error: "Failed to update chat wallpaper." }),
+      );
+    }
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch {}
     }
   }
 }

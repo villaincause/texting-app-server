@@ -1,8 +1,53 @@
-import { getConnection } from '../config/database.js';
+import { getConnection } from "../config/database.js";
 
 const sendResponse = (res, statusCode, data) => {
-  res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+  res.writeHead(statusCode, { "Content-Type": "application/json" });
   res.end(JSON.stringify(data));
+};
+
+// Save or refresh Expo Push Token in USER_DEVICE
+export const registerPushToken = async (req, res, body, userId) => {
+  const { pushToken, deviceName = null, deviceType = null } = body || {};
+
+  if (!pushToken) {
+    return sendResponse(res, 400, { error: "pushToken is required" });
+  }
+
+  let conn;
+  try {
+    conn = await getConnection();
+
+    const existing = await conn.execute(
+      `SELECT DEVICE_ID FROM USER_DEVICE WHERE FCM_TOKEN = :pushToken`,
+      { pushToken },
+    );
+
+    if (existing.rows && existing.rows.length > 0) {
+      await conn.execute(
+        `UPDATE USER_DEVICE
+         SET USER_ID = :userId,
+             DEVICE_NAME = COALESCE(:deviceName, DEVICE_NAME),
+             DEVICE_TYPE = COALESCE(:deviceType, DEVICE_TYPE),
+             LAST_LOGIN = CURRENT_TIMESTAMP
+         WHERE FCM_TOKEN = :pushToken`,
+        { userId: Number(userId), deviceName, deviceType, pushToken },
+        { autoCommit: true },
+      );
+    } else {
+      await conn.execute(
+        `INSERT INTO USER_DEVICE (USER_ID, DEVICE_NAME, DEVICE_TYPE, FCM_TOKEN, LAST_LOGIN)
+         VALUES (:userId, :deviceName, :deviceType, :pushToken, CURRENT_TIMESTAMP)`,
+        { userId: Number(userId), deviceName, deviceType, pushToken },
+        { autoCommit: true },
+      );
+    }
+
+    return sendResponse(res, 200, { message: "Push token registered" });
+  } catch (err) {
+    return sendResponse(res, 500, { error: err.message });
+  } finally {
+    if (conn) await conn.close();
+  }
 };
 
 // Fetch user notifications
@@ -10,17 +55,16 @@ export const getUserNotifications = async (req, res, userId) => {
   let conn;
   try {
     conn = await getConnection();
-    
-    // Fix: Table name is NOTIFICATION (Singular)
+
     const result = await conn.execute(
       `SELECT NOTIFICATION_ID, TYPE, TITLE, BODY, CHAT_ID, ASSIGNMENT_ID, IS_READ, CREATED_AT
        FROM NOTIFICATION
        WHERE USER_ID = :userId
        ORDER BY CREATED_AT DESC`,
-      [userId]
+      [userId],
     );
 
-    const notifications = (result.rows || []).map(row => {
+    const notifications = (result.rows || []).map((row) => {
       const notifId = row.NOTIFICATION_ID ?? row[0];
       const type = row.TYPE ?? row[1];
       const title = row.TITLE ?? row[2];
@@ -40,14 +84,46 @@ export const getUserNotifications = async (req, res, userId) => {
         isRead,
         createdAt,
         navigation: {
-          target: assignmentId ? 'ASSIGNMENT_SUBMISSION_SCREEN' : 'CHAT_SCREEN',
+          target: assignmentId ? "ASSIGNMENT_SUBMISSION_SCREEN" : "CHAT_SCREEN",
           chatId,
-          assignmentId
-        }
+          assignmentId,
+        },
       };
     });
 
     return sendResponse(res, 200, { notifications });
+  } catch (err) {
+    return sendResponse(res, 500, { error: err.message });
+  } finally {
+    if (conn) await conn.close();
+  }
+};
+
+// Get Mute Status for a Chat
+export const getChatMuteStatus = async (req, res, userId, chatId) => {
+  let conn;
+  try {
+    conn = await getConnection();
+    const result = await conn.execute(
+      `SELECT MUTED_UNTIL
+       FROM CHAT_MUTE_PREFERENCES
+       WHERE USER_ID = :userId AND CHAT_ID = :chatId`,
+      { userId: Number(userId), chatId: Number(chatId) },
+    );
+
+    if (!result.rows || result.rows.length === 0) {
+      return sendResponse(res, 200, { isMuted: false, mutedUntil: null });
+    }
+
+    const row = result.rows[0];
+    const mutedUntil =
+      row.MUTED_UNTIL ?? (Array.isArray(row) ? row[0] : null);
+    const isMuted = mutedUntil ? new Date(mutedUntil) > new Date() : false;
+
+    return sendResponse(res, 200, {
+      isMuted,
+      mutedUntil: isMuted ? mutedUntil : null,
+    });
   } catch (err) {
     return sendResponse(res, 500, { error: err.message });
   } finally {
@@ -62,29 +138,34 @@ export const setChatMute = async (req, res, body, userId, chatId) => {
   let mutedUntil = null;
   const now = new Date();
 
-  if (muteOption === '15m') mutedUntil = new Date(now.getTime() + 15 * 60000);
-  else if (muteOption === '1h') mutedUntil = new Date(now.getTime() + 60 * 60000);
-  else if (muteOption === '2h') mutedUntil = new Date(now.getTime() + 120 * 60000);
-  else if (muteOption === '6h') mutedUntil = new Date(now.getTime() + 360 * 60000);
-  else if (muteOption === 'off') mutedUntil = new Date('2099-12-31T23:59:59Z'); // Indefinite
-  else if (muteOption === 'unmute') mutedUntil = null;
-  else return sendResponse(res, 400, { error: 'Invalid muteOption' });
+  if (muteOption === "15m") mutedUntil = new Date(now.getTime() + 15 * 60000);
+  else if (muteOption === "1h")
+    mutedUntil = new Date(now.getTime() + 60 * 60000);
+  else if (muteOption === "2h")
+    mutedUntil = new Date(now.getTime() + 120 * 60000);
+  else if (muteOption === "6h")
+    mutedUntil = new Date(now.getTime() + 360 * 60000);
+  else if (muteOption === "off")
+    mutedUntil = new Date("2099-12-31T23:59:59Z");
+  else if (muteOption === "unmute") mutedUntil = null;
+  else return sendResponse(res, 400, { error: "Invalid muteOption" });
 
   let conn;
   try {
     conn = await getConnection();
 
     if (mutedUntil === null) {
-      // Unmute
       await conn.execute(
         `DELETE FROM CHAT_MUTE_PREFERENCES WHERE USER_ID = :userId AND CHAT_ID = :chatId`,
-        { userId, chatId },
-        { autoCommit: true }
+        { userId: Number(userId), chatId: Number(chatId) },
+        { autoCommit: true },
       );
-      return sendResponse(res, 200, { message: 'Chat unmuted successfully' });
+      return sendResponse(res, 200, {
+        message: "Chat unmuted successfully",
+        isMuted: false,
+      });
     }
 
-    // Merge/Upsert Mute Record
     await conn.execute(
       `MERGE INTO CHAT_MUTE_PREFERENCES target
        USING (SELECT :userId AS u_id, :chatId AS c_id FROM DUAL) src
@@ -93,11 +174,15 @@ export const setChatMute = async (req, res, body, userId, chatId) => {
          UPDATE SET MUTED_UNTIL = :mutedUntil
        WHEN NOT MATCHED THEN 
          INSERT (USER_ID, CHAT_ID, MUTED_UNTIL) VALUES (:userId, :chatId, :mutedUntil)`,
-      { userId, chatId, mutedUntil },
-      { autoCommit: true }
+      { userId: Number(userId), chatId: Number(chatId), mutedUntil },
+      { autoCommit: true },
     );
 
-    return sendResponse(res, 200, { message: 'Chat muted successfully', mutedUntil });
+    return sendResponse(res, 200, {
+      message: "Chat muted successfully",
+      isMuted: true,
+      mutedUntil,
+    });
   } catch (err) {
     return sendResponse(res, 500, { error: err.message });
   } finally {
