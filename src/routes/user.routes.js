@@ -1,4 +1,5 @@
 import { authenticateToken } from '../middleware/auth.js';
+import { handlePhoneChange } from '../controllers/phoneChange.controller.js';
 import {
   handleGetProfile,
   handleUpdateProfile,
@@ -18,6 +19,12 @@ export async function handleUserRoutes(req, res) {
   // Verify Auth
   const user = authenticateToken(req, res);
   if (!user) return true; // Handled by auth middleware (401 response)
+
+  if (req.method === 'POST' &&
+      ['/api/user/profile/phone/send', '/api/user/profile/phone/verify'].includes(pathname)) {
+    await handlePhoneChange(req, res, pathname.endsWith('/verify'));
+    return true;
+  }
 
   // GET /api/users - Fetch All Users
   if ((pathname === '/api/users' || pathname === '/api/users/') && req.method === 'GET') {

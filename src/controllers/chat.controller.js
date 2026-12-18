@@ -1,5 +1,6 @@
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
+import { visiblePhoneSql } from "../utils/phonePrivacy.js";
 import { getIO } from "../socket/socket.js";
 import { decryptText } from "../utils/encryption.js";
 import {
@@ -340,7 +341,7 @@ export async function handleGetGroupMembers(req, res, chatId) {
         u.USER_ID,
         u.USERNAME,
         u.FULL_NAME,
-        u.PHONE_NUMBER,
+        ${visiblePhoneSql("u", "viewerId")} AS PHONE_NUMBER,
         u.PROFILE_PICTURE,
         u.IS_ONLINE,
         u.LAST_SEEN,
@@ -354,7 +355,7 @@ export async function handleGetGroupMembers(req, res, chatId) {
 
     const result = await connection.execute(
       sql,
-      { chatId },
+      { chatId, viewerId: req.user.userId },
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 

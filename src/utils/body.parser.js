@@ -46,8 +46,7 @@ export function parseJsonBody(req, maxSizeBytes = 50 * 1024 * 1024) {
 
         resolve(JSON.parse(cleanBody));
       } catch (err) {
-        console.error('[Body Parser Error] Failed to parse JSON:', err.message);
-        console.error('Raw Payload Snapshot (first 200 chars):', body.slice(0, 200));
+        console.error('[Body Parser Error] Failed to parse JSON:', err.name);
         reject(new Error('Invalid JSON payload'));
       }
     });
