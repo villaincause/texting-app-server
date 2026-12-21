@@ -1,3 +1,4 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import cloudinary from "../config/cloudinary.js";
 import { config } from "../config/env.js";
 
@@ -34,6 +35,7 @@ export const handleGenerateUploadSignature = async (req, res) => {
   } catch (error) {
     console.error("Cloudinary signature error:", error);
 
+    markDatabaseError(res, error);
     res.writeHead(500);
 
     return res.end(
@@ -171,6 +173,7 @@ export const handleGetMediaFile = async (req, res) => {
   } catch (error) {
     console.error("Media file proxy error:", error);
     if (!res.headersSent) {
+      markDatabaseError(res, error);
       res.writeHead(500);
       return res.end(
         JSON.stringify({
@@ -286,6 +289,7 @@ export const handleUploadProfilePicture = async (req, res) => {
     console.error("Profile picture upload error:", error);
 
     if (!res.headersSent) {
+      markDatabaseError(res, error);
       res.writeHead(500);
 
       return res.end(

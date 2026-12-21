@@ -1,3 +1,4 @@
+import { markDatabaseError } from "./utils/database-error.js";
 import http from "http";
 import oracledb from "oracledb";
 import jwt from "jsonwebtoken";
@@ -26,6 +27,7 @@ const requestHandler = async (req, res) => {
   // Set default JSON headers and CORS
   res.setHeader("Content-Type", "application/json");
   res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Expose-Headers", "X-Database-Error");
   res.setHeader(
     "Access-Control-Allow-Methods",
     "GET, POST, PUT, PATCH, DELETE, OPTIONS"
@@ -146,6 +148,7 @@ const requestHandler = async (req, res) => {
   } catch (err) {
     console.error("Request Error:", err);
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(
         JSON.stringify({ error: err.message || "Internal Server Error" })

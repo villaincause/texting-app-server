@@ -1,5 +1,7 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
+import { visiblePhoneSql } from "../utils/phonePrivacy.js";
 
 // Generate canonical phone variants so local (01XXXXXXXXX) and E.164 (+8801XXXXXXXXX) match
 function getPhoneVariants(phone) {
@@ -50,7 +52,7 @@ export async function handleGetContacts(req, res) {
         u.USER_ID AS CONTACT_USER_ID,
         u.USERNAME,
         u.FULL_NAME,
-        u.PHONE_NUMBER,
+        ${visiblePhoneSql("u", "userId")} AS PHONE_NUMBER,
         u.PROFILE_PICTURE,
         u.BIO,
         u.IS_ONLINE,
@@ -80,6 +82,7 @@ export async function handleGetContacts(req, res) {
     console.error("Get Contacts Error:", err);
 
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500, { "Content-Type": "application/json" });
       return res.end(
         JSON.stringify({
@@ -99,9 +102,9 @@ export async function handleGetContacts(req, res) {
 // Sync phone contacts from mobile device
 export async function handleSyncContacts(req, res) {
   const userId = req.user?.userId;
-  const { phoneNumbers } = req.body || {};
+  const { phoneNumbers, completeAddressBook } = req.body || {};
 
-  if (!Array.isArray(phoneNumbers) || phoneNumbers.length === 0) {
+  if (!Array.isArray(phoneNumbers) || (phoneNumbers.length === 0 && completeAddressBook !== true)) {
     if (!res.headersSent) {
       res.writeHead(400, { "Content-Type": "application/json" });
       return res.end(
@@ -122,7 +125,7 @@ export async function handleSyncContacts(req, res) {
     // Map each phone variant to the user's saved contact name
     const variantToName = new Map();
     for (const item of phoneNumbers) {
-      if (!item?.phoneNumber) continue;
+      if (typeof item?.phoneNumber !== "string") continue;
       const savedName = item.savedName ? String(item.savedName).trim() : null;
       const variants = getPhoneVariants(item.phoneNumber);
 
@@ -133,7 +136,17 @@ export async function handleSyncContacts(req, res) {
       }
     }
 
+    if (completeAddressBook === true) {
+      // a full sync replaces address book evidence while keeping saved contacts
+      await connection.execute(
+        "UPDATE CONTACTS SET MATCHED_PHONE_NUMBER = NULL WHERE USER_ID = :userId AND MATCHED_PHONE_NUMBER IS NOT NULL",
+        { userId },
+        { autoCommit: false },
+      );
+    }
+
     if (variantToName.size === 0) {
+      await connection.commit();
       res.writeHead(200, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ message: "Sync complete", syncedCount: 0 }));
     }
@@ -145,16 +158,13 @@ export async function handleSyncContacts(req, res) {
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
-    const matchedUsers = new Map(); // CONTACT_USER_ID -> savedName
+    const matchedUsers = new Map();
     for (const row of usersResult.rows || []) {
       const dbVariants = getPhoneVariants(row.PHONE_NUMBER);
       for (const v of dbVariants) {
         if (variantToName.has(v)) {
           const candidateName = variantToName.get(v);
-          const existingName = matchedUsers.get(row.USER_ID);
-          if (!existingName || (candidateName && candidateName !== "Unknown")) {
-            matchedUsers.set(row.USER_ID, candidateName);
-          }
+          matchedUsers.set(row.USER_ID, { savedName: candidateName, matchedPhone: row.PHONE_NUMBER });
           break;
         }
       }
@@ -164,12 +174,14 @@ export async function handleSyncContacts(req, res) {
       INSERT INTO CONTACTS (
         USER_ID,
         CONTACT_USER_ID,
-        SAVED_NAME
+        SAVED_NAME,
+        MATCHED_PHONE_NUMBER
       )
       SELECT
         :userId,
         :contactUserId,
-        :savedName
+        :savedName,
+        :matchedPhone
       FROM DUAL
       WHERE NOT EXISTS (
         SELECT 1
@@ -179,38 +191,38 @@ export async function handleSyncContacts(req, res) {
       )
     `;
 
-    const updateNameSql = `
+    const updateContactSql = `
       UPDATE CONTACTS
-      SET SAVED_NAME = :savedName
+      SET SAVED_NAME = CASE WHEN :savedName <> 'Unknown' THEN :savedName ELSE SAVED_NAME END,
+          MATCHED_PHONE_NUMBER = :matchedPhone
       WHERE USER_ID = :userId
         AND CONTACT_USER_ID = :contactUserId
-        AND :savedName IS NOT NULL
-        AND :savedName != 'Unknown'
-        AND NVL(SAVED_NAME, '') != :savedName
     `;
 
     let syncedCount = 0;
 
-    for (const [contactUserId, savedName] of matchedUsers.entries()) {
+    for (const [contactUserId, { savedName, matchedPhone }] of matchedUsers) {
       const insertRes = await connection.execute(
         insertSql,
         {
           userId,
           contactUserId,
           savedName: savedName || null,
+          matchedPhone,
         },
         { autoCommit: false },
       );
 
       if (insertRes.rowsAffected > 0) {
         syncedCount += insertRes.rowsAffected;
-      } else if (savedName) {
+      } else {
         await connection.execute(
-          updateNameSql,
+          updateContactSql,
           {
             userId,
             contactUserId,
-            savedName,
+            savedName: savedName || null,
+            matchedPhone,
           },
           { autoCommit: false },
         );
@@ -239,6 +251,7 @@ export async function handleSyncContacts(req, res) {
     }
 
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500, { "Content-Type": "application/json" });
 
       return res.end(

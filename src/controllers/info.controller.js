@@ -1,12 +1,15 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from 'oracledb';
 import { getConnection } from '../config/database.js';
 import { createAndSendNotification } from '../services/notification.service.js';
-import { getIO } from '../socket/socket.js';
+import { getIO, notifyChatListChanged } from '../socket/socket.js';
 import { encryptText } from '../utils/encryption.js';
+import { fitGroupTimelineMessage } from '../utils/group-timeline.js';
 
 // Helper function to check user role in a chat
 async function getUserRole(connection, chatId, userId) {
-  const sql = `SELECT ROLE FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :userId`;
+  const sql = `SELECT ROLE FROM CHAT_MEMBER
+    WHERE CHAT_ID = :chatId AND USER_ID = :userId AND LEFT_AT IS NULL`;
   const result = await connection.execute(
     sql,
     { chatId, userId },
@@ -61,7 +64,7 @@ function normalizeDbFileType(rawType, fileName = '') {
 // Helper to insert a big announcement message into the group chat
 async function insertGroupAnnouncementMessage(
   connection,
-  { chatId, senderId, messageText, attachments = [] }
+  { chatId, senderId, messageText, attachments = [], type = 'ANNOUNCEMENT' }
 ) {
   const senderRes = await connection.execute(
     `SELECT USERNAME, FULL_NAME, PROFILE_PICTURE FROM USERS WHERE USER_ID = :senderId`,
@@ -70,8 +73,8 @@ async function insertGroupAnnouncementMessage(
   );
   const senderInfo = senderRes.rows[0] || {};
 
-  const encryptedMessageText = encryptText(messageText);
-  let messageType = 'ANNOUNCEMENT';
+  const { text, encrypted } = fitGroupTimelineMessage(messageText, encryptText);
+  let messageType = type;
   let newMessageId;
 
   try {
@@ -82,15 +85,15 @@ async function insertGroupAnnouncementMessage(
       {
         chatId,
         senderId,
-        messageText: encryptedMessageText,
+        messageText: encrypted,
         messageType,
         messageId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
-      }
+      }, { autoCommit: false }
     );
     newMessageId = msgRes.outBinds.messageId[0];
   } catch (err) {
     // Fallback to 'TEXT' if the database has a strict CHECK constraint on MESSAGE_TYPE
-    if (String(err.message || '').includes('ORA-02290')) {
+    if (messageType === 'ANNOUNCEMENT' && err.errorNum === 2290) {
       messageType = 'TEXT';
       const fallbackRes = await connection.execute(
         `INSERT INTO MESSAGE (CHAT_ID, SENDER_ID, MESSAGE_TEXT, MESSAGE_TYPE, REPLY_TO)
@@ -99,10 +102,10 @@ async function insertGroupAnnouncementMessage(
         {
           chatId,
           senderId,
-          messageText: encryptedMessageText,
+          messageText: encrypted,
           messageType,
           messageId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
-        }
+        }, { autoCommit: false }
       );
       newMessageId = fallbackRes.outBinds.messageId[0];
     } else {
@@ -137,7 +140,7 @@ async function insertGroupAnnouncementMessage(
         fileType: safeFileType,
         fileSize,
         attId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
-      });
+      }, { autoCommit: false });
 
       insertedAttachments.push({
         ATTACHMENT_ID: attRes.outBinds.attId[0],
@@ -152,13 +155,13 @@ async function insertGroupAnnouncementMessage(
 
   await connection.execute(
     `UPDATE CHAT SET LAST_MESSAGE_ID = :newMessageId WHERE CHAT_ID = :chatId`,
-    { newMessageId, chatId }
+    { newMessageId, chatId }, { autoCommit: false }
   );
 
   await connection.execute(
     `INSERT INTO MESSAGE_STATUS (MESSAGE_ID, USER_ID, STATUS)
      VALUES (:newMessageId, :senderId, 'SENT')`,
-    { newMessageId, senderId }
+    { newMessageId, senderId }, { autoCommit: false }
   );
 
   return {
@@ -168,7 +171,7 @@ async function insertGroupAnnouncementMessage(
     SENDER_USERNAME: senderInfo.USERNAME,
     SENDER_FULL_NAME: senderInfo.FULL_NAME,
     SENDER_PROFILE_PICTURE: senderInfo.PROFILE_PICTURE,
-    MESSAGE_TEXT: messageText,
+    MESSAGE_TEXT: text,
     MESSAGE_TYPE: messageType,
     REPLY_TO: null,
     IS_EDITED: 'N',
@@ -228,6 +231,7 @@ export async function handleGetNotices(req, res, chatId) {
     return res.end(JSON.stringify({ notices: Array.from(noticesMap.values()) }));
   } catch (err) {
     console.error('Fetch Notices Error:', err);
+    markDatabaseError(res, err);
     res.writeHead(500, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ error: 'Failed to fetch notices' }));
   } finally {
@@ -270,7 +274,7 @@ export async function handleCreateNotice(req, res, chatId) {
       title,
       content,
       noticeId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
-    });
+    }, { autoCommit: false });
 
     const noticeId = noticeResult.outBinds.noticeId[0];
 
@@ -292,7 +296,7 @@ export async function handleCreateNotice(req, res, chatId) {
             fileName
           ),
           fileSize: Number(att.fileSize || att.size || 0),
-        });
+        }, { autoCommit: false });
       }
     }
 
@@ -317,6 +321,7 @@ export async function handleCreateNotice(req, res, chatId) {
     try {
       const io = getIO();
       io.to(`chat_${chatId}`).emit('receive_message', messagePayload);
+      await notifyChatListChanged(connection, chatId);
       io.to(`chat_${chatId}`).emit('group_pinned_update', {
         chatId: Number(chatId),
         type: 'NOTICE',
@@ -373,6 +378,7 @@ export async function handleCreateNotice(req, res, chatId) {
         await connection.rollback();
       } catch (e) {}
     }
+    markDatabaseError(res, err);
     res.writeHead(500, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ error: 'Failed to create notice' }));
   } finally {
@@ -452,6 +458,7 @@ export async function handleGetAssignments(req, res, chatId) {
     );
   } catch (err) {
     console.error('Fetch Assignments Error:', err);
+    markDatabaseError(res, err);
     res.writeHead(500, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ error: 'Failed to fetch assignments' }));
   } finally {
@@ -502,7 +509,7 @@ export async function handleCreateAssignment(req, res, chatId) {
       description: description || '',
       dueDate: parsedDueDate,
       assignmentId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
-    });
+    }, { autoCommit: false });
 
     const assignmentId = result.outBinds.assignmentId[0];
 
@@ -524,7 +531,7 @@ export async function handleCreateAssignment(req, res, chatId) {
             fileName
           ),
           fileSize: Number(att.fileSize || att.size || 0),
-        });
+        }, { autoCommit: false });
       }
     }
 
@@ -560,6 +567,7 @@ export async function handleCreateAssignment(req, res, chatId) {
     try {
       const io = getIO();
       io.to(`chat_${chatId}`).emit('receive_message', messagePayload);
+      await notifyChatListChanged(connection, chatId);
       io.to(`chat_${chatId}`).emit('group_pinned_update', {
         chatId: Number(chatId),
         type: 'ASSIGNMENT',
@@ -616,6 +624,7 @@ export async function handleCreateAssignment(req, res, chatId) {
         await connection.rollback();
       } catch (e) {}
     }
+    markDatabaseError(res, err);
     res.writeHead(500, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ error: 'Failed to create assignment' }));
   } finally {
@@ -649,10 +658,14 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
   try {
     connection = await getConnection();
 
-    const checkLockSql = `SELECT IS_LOCKED FROM ASSIGNMENT WHERE ASSIGNMENT_ID = :assignmentId`;
+    const checkLockSql = `SELECT a.IS_LOCKED, a.CHAT_ID, a.TITLE
+      FROM ASSIGNMENT a
+      JOIN CHAT_MEMBER cm ON cm.CHAT_ID = a.CHAT_ID
+        AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
+      WHERE a.ASSIGNMENT_ID = :assignmentId`;
     const lockRes = await connection.execute(
       checkLockSql,
-      { assignmentId },
+      { assignmentId, userId },
       { outFormat: oracledb.OUT_FORMAT_OBJECT }
     );
     if (lockRes.rows.length === 0 || lockRes.rows[0].IS_LOCKED === 'Y') {
@@ -687,12 +700,26 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
       fileType,
       fileSize,
       note,
-    });
+    }, { autoCommit: false });
 
+    // keep submissions private while acknowledging them in the group timeline
+    const assignment = lockRes.rows[0];
+    const chatMessage = await insertGroupAnnouncementMessage(connection, {
+      chatId: assignment.CHAT_ID,
+      senderId: userId,
+      messageText: `Submitted assignment: ${assignment.TITLE}`,
+      type: 'TEXT',
+    });
     await connection.commit();
+    try {
+      getIO().to(`chat_${assignment.CHAT_ID}`).emit('receive_message', chatMessage);
+      await notifyChatListChanged(connection, assignment.CHAT_ID);
+    } catch (error) {
+      console.warn('Assignment submission broadcast failed:', error.message);
+    }
     res.writeHead(201, { 'Content-Type': 'application/json' });
     return res.end(
-      JSON.stringify({ message: 'Assignment submitted successfully' })
+      JSON.stringify({ message: 'Assignment submitted successfully', chatMessage })
     );
   } catch (err) {
     console.error('Submit Assignment Error:', err);
@@ -701,6 +728,7 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
         await connection.rollback();
       } catch (e) {}
     }
+    markDatabaseError(res, err);
     res.writeHead(500, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ error: 'Failed to submit assignment' }));
   } finally {
@@ -774,6 +802,7 @@ export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
     return res.end(JSON.stringify({ submissions }));
   } catch (err) {
     console.error('Fetch Submissions Error:', err);
+    markDatabaseError(res, err);
     res.writeHead(500, { 'Content-Type': 'application/json' });
     return res.end(
       JSON.stringify({ error: 'Failed to fetch assignment submissions' })

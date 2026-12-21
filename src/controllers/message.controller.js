@@ -1,7 +1,8 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { createAndSendNotification } from "../services/notification.service.js";
-import { getIO, getUserSockets } from "../socket/socket.js";
+import { getIO, getUserSockets, notifyChatListChanged } from "../socket/socket.js";
 import { destroyCloudinaryAssets } from "../utils/cloudinary.delete.js";
 import { decryptText, encryptText } from "../utils/encryption.js";
 import { decodeChatMessageText, isWallpaperNotice, WALLPAPER_CHANGE_TYPE } from "../utils/wallpaperActivity.js";
@@ -70,8 +71,17 @@ export async function handleSendMessage(req, res) {
     connection = await getConnection();
 
     const memberCheckSql = `
-      SELECT 1 FROM CHAT_MEMBER 
-      WHERE CHAT_ID = :chatId AND USER_ID = :senderId
+      SELECT 1 FROM CHAT_MEMBER cm
+      JOIN CHAT c ON c.CHAT_ID = cm.CHAT_ID
+      WHERE cm.CHAT_ID = :chatId AND cm.USER_ID = :senderId
+        AND cm.LEFT_AT IS NULL
+        AND (c.CHAT_TYPE <> 'DIRECT' OR NOT EXISTS (
+          SELECT 1 FROM CHAT_MEMBER peer
+          JOIN BLOCKED_USER b ON
+            (b.USER_ID = :senderId AND b.BLOCKED_USER_ID = peer.USER_ID)
+            OR (b.USER_ID = peer.USER_ID AND b.BLOCKED_USER_ID = :senderId)
+          WHERE peer.CHAT_ID = cm.CHAT_ID AND peer.USER_ID <> :senderId
+        ))
     `;
     const memberResult = await connection.execute(memberCheckSql, {
       chatId,
@@ -82,7 +92,7 @@ export async function handleSendMessage(req, res) {
       if (!res.headersSent) {
         res.writeHead(403);
         return res.end(
-          JSON.stringify({ error: "You are not a member of this chat" }),
+          JSON.stringify({ error: "You can't send messages to this chat." }),
         );
       }
       return;
@@ -199,6 +209,7 @@ export async function handleSendMessage(req, res) {
     try {
       io = getIO();
       io.to(`chat_${chatId}`).emit("receive_message", messagePayload);
+      await notifyChatListChanged(connection, chatId);
     } catch (socketErr) {
       console.warn("Socket broadcast warning:", socketErr.message);
     }
@@ -239,6 +250,7 @@ export async function handleSendMessage(req, res) {
           title: notifTitle,
           body: previewBody,
           chatId: Number(chatId),
+          senderProfilePicture: senderInfo.PROFILE_PICTURE,
         }).catch((nErr) =>
           console.warn("Recipient notification error:", nErr.message),
         );
@@ -264,6 +276,7 @@ export async function handleSendMessage(req, res) {
       } catch {}
     }
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(JSON.stringify({ error: "Failed to send message" }));
     }
@@ -366,6 +379,11 @@ export async function handleGetMessages(req, res, chatId) {
           m.IS_EDITED,
           m.DELETED_FOR_ALL,
           m.SENT_AT,
+          CASE WHEN m.SENDER_ID = :userId AND EXISTS (
+            SELECT 1 FROM MESSAGE_STATUS receipt
+            WHERE receipt.MESSAGE_ID = m.MESSAGE_ID
+              AND receipt.USER_ID <> m.SENDER_ID AND receipt.STATUS = 'SEEN'
+          ) THEN 'SEEN' ELSE 'SENT' END AS MESSAGE_STATUS,
           CASE WHEN sm.STAR_ID IS NOT NULL THEN 'Y' ELSE 'N' END AS IS_STARRED
         FROM MESSAGE m
         JOIN USERS u ON m.SENDER_ID = u.USER_ID
@@ -458,6 +476,7 @@ export async function handleGetMessages(req, res, chatId) {
   } catch (err) {
     console.error("Fetch Messages Error:", err);
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(JSON.stringify({ error: "Failed to retrieve messages" }));
     }
@@ -574,6 +593,7 @@ export async function handleEditMessage(req, res, messageId) {
       } catch {}
     }
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(JSON.stringify({ error: "Failed to edit message" }));
     }
@@ -598,7 +618,8 @@ export async function handleToggleStarMessage(req, res, messageId) {
       `SELECT m.CHAT_ID
        FROM MESSAGE m
        JOIN CHAT_MEMBER cm ON cm.CHAT_ID = m.CHAT_ID AND cm.USER_ID = :userId
-       WHERE m.MESSAGE_ID = :messageId AND m.DELETED_FOR_ALL = 'N'`,
+         AND cm.LEFT_AT IS NULL
+       WHERE m.MESSAGE_ID = :messageId AND NVL(m.DELETED_FOR_ALL, 'N') = 'N'`,
       { messageId: Number(messageId), userId: Number(userId) },
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
@@ -662,6 +683,7 @@ export async function handleToggleStarMessage(req, res, messageId) {
       } catch {}
     }
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(JSON.stringify({ error: "Failed to star message" }));
     }
@@ -851,6 +873,7 @@ export async function handleDeleteMessage(req, res, messageId) {
       } catch {}
     }
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(JSON.stringify({ error: "Failed to delete message" }));
     }

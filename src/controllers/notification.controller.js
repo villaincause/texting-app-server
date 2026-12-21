@@ -1,3 +1,4 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import { getConnection } from "../config/database.js";
 
 const sendResponse = (res, statusCode, data) => {
@@ -44,6 +45,7 @@ export const registerPushToken = async (req, res, body, userId) => {
 
     return sendResponse(res, 200, { message: "Push token registered" });
   } catch (err) {
+    markDatabaseError(res, err);
     return sendResponse(res, 500, { error: err.message });
   } finally {
     if (conn) await conn.close();
@@ -93,6 +95,7 @@ export const getUserNotifications = async (req, res, userId) => {
 
     return sendResponse(res, 200, { notifications });
   } catch (err) {
+    markDatabaseError(res, err);
     return sendResponse(res, 500, { error: err.message });
   } finally {
     if (conn) await conn.close();
@@ -125,6 +128,7 @@ export const getChatMuteStatus = async (req, res, userId, chatId) => {
       mutedUntil: isMuted ? mutedUntil : null,
     });
   } catch (err) {
+    markDatabaseError(res, err);
     return sendResponse(res, 500, { error: err.message });
   } finally {
     if (conn) await conn.close();
@@ -184,6 +188,7 @@ export const setChatMute = async (req, res, body, userId, chatId) => {
       mutedUntil,
     });
   } catch (err) {
+    markDatabaseError(res, err);
     return sendResponse(res, 500, { error: err.message });
   } finally {
     if (conn) await conn.close();

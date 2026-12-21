@@ -1,4 +1,7 @@
+import { markDatabaseError } from "../utils/database-error.js";
+import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
+import { visiblePhoneSql } from "../utils/phonePrivacy.js";
 
 /**
  * GET /api/search?q=query
@@ -25,8 +28,9 @@ export const searchAll = async (req, res, userId) => {
     const searchPattern = `%${query.toLowerCase()}%`;
 
     // 1. Search Contacts (Uses CONTACTS table and JOINs with USERS)
+    const phone = visiblePhoneSql("u", "userId");
     const contactsSql = `
-      SELECT u.USER_ID, u.FULL_NAME, u.USERNAME, u.PHONE_NUMBER, u.PROFILE_PICTURE, u.IS_ONLINE, c.SAVED_NAME
+      SELECT u.USER_ID, u.FULL_NAME, u.USERNAME, ${phone}, u.PROFILE_PICTURE, u.IS_ONLINE, c.SAVED_NAME
       FROM CONTACTS c
       JOIN USERS u ON c.CONTACT_USER_ID = u.USER_ID
       WHERE c.USER_ID = :userId
@@ -34,13 +38,13 @@ export const searchAll = async (req, res, userId) => {
           LOWER(u.FULL_NAME) LIKE :query 
           OR LOWER(u.USERNAME) LIKE :query 
           OR LOWER(c.SAVED_NAME) LIKE :query
-          OR u.PHONE_NUMBER LIKE :query
+          OR (${phone}) LIKE :query
         )
     `;
     const contactsResult = await connection.execute(contactsSql, {
       userId,
       query: searchPattern,
-    });
+    }, { outFormat: oracledb.OUT_FORMAT_ARRAY });
 
     const contacts = contactsResult.rows.map((row) => ({
       userId: row[0],
@@ -109,6 +113,7 @@ export const searchAll = async (req, res, userId) => {
     );
   } catch (err) {
     console.error("Error performing search:", err);
+    markDatabaseError(res, err);
     res.writeHead(500, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "Failed to perform search" }));
   } finally {

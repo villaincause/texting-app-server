@@ -1,5 +1,9 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
+import { config } from "../config/env.js";
 import { getConnection } from "../config/database.js";
+import { visiblePhoneSql } from "../utils/phonePrivacy.js";
+import { parseProfileUpdate } from "../utils/profileSettings.js";
 
 // Get Registered Contacts Only (Scoped to current user's CONTACTS so non-contacts are never exposed)
 export async function handleGetAllUsers(req, res) {
@@ -19,7 +23,7 @@ export async function handleGetAllUsers(req, res) {
         u.USER_ID,
         u.USERNAME,
         u.EMAIL,
-        u.PHONE_NUMBER,
+        ${visiblePhoneSql("u", "userId")} AS PHONE_NUMBER,
         NVL(c.SAVED_NAME, u.FULL_NAME) AS FULL_NAME,
         c.SAVED_NAME,
         u.PROFILE_PICTURE,
@@ -61,6 +65,7 @@ export async function handleGetAllUsers(req, res) {
     return res.end(JSON.stringify({ users }));
   } catch (err) {
     console.error("Get All Users Error:", err);
+    markDatabaseError(res, err);
     res.writeHead(500, { "Content-Type": "application/json" });
     return res.end(
       JSON.stringify({
@@ -91,14 +96,15 @@ export async function handleGetUserById(req, res, targetUserId) {
     connection = await getConnection();
 
     const sql = `
-      SELECT USER_ID, USERNAME, EMAIL, PHONE_NUMBER, FULL_NAME, PROFILE_PICTURE, BIO, ACCOUNT_STATUS, IS_ONLINE, CREATED_AT, LAST_SEEN
-      FROM USERS
+      SELECT USER_ID, USERNAME, EMAIL, ${visiblePhoneSql("u", "viewerId")} AS PHONE_NUMBER,
+             FULL_NAME, PROFILE_PICTURE, BIO, ACCOUNT_STATUS, IS_ONLINE, CREATED_AT, LAST_SEEN
+      FROM USERS u
       WHERE USER_ID = :targetUserId
     `;
 
     const result = await connection.execute(
       sql,
-      { targetUserId },
+      { targetUserId, viewerId: req.user.userId },
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
@@ -135,6 +141,7 @@ export async function handleGetUserById(req, res, targetUserId) {
     );
   } catch (err) {
     console.error("Get User By ID Error:", err);
+    markDatabaseError(res, err);
     res.writeHead(500);
     return res.end(
       JSON.stringify({
@@ -167,7 +174,11 @@ export async function handleGetProfile(req, res) {
     connection = await getConnection();
 
     const sql = `
-      SELECT USER_ID, USERNAME, EMAIL, PHONE_NUMBER, FULL_NAME, PROFILE_PICTURE, BIO, ACCOUNT_STATUS, CREATED_AT, LAST_SEEN
+      SELECT USER_ID, USERNAME, EMAIL, PHONE_NUMBER, FULL_NAME, PHONE_VISIBILITY,
+             CASE WHEN USERNAME_CHANGED_AT + INTERVAL '15' DAY > SYSTIMESTAMP
+                  THEN USERNAME_CHANGED_AT + INTERVAL '15' DAY END AS NEXT_USERNAME_CHANGE,
+             PROFILE_PICTURE, BIO, ACCOUNT_STATUS, CREATED_AT, LAST_SEEN,
+             TO_CHAR(DATE_OF_BIRTH, 'YYYY-MM-DD') AS BIRTHDAY
       FROM USERS
       WHERE USER_ID = :userId
     `;
@@ -203,6 +214,9 @@ export async function handleGetProfile(req, res) {
           profilePicture: user.PROFILE_PICTURE || null,
           bio: user.BIO || null,
           accountStatus: user.ACCOUNT_STATUS,
+          phoneVisibility: user.PHONE_VISIBILITY,
+          nextUsernameChange: formatDate(user.NEXT_USERNAME_CHANGE),
+          birthday: user.BIRTHDAY || null,
           createdAt: formatDate(user.CREATED_AT),
           lastSeen: formatDate(user.LAST_SEEN),
         },
@@ -210,6 +224,7 @@ export async function handleGetProfile(req, res) {
     );
   } catch (err) {
     console.error("Get Profile Error:", err);
+    markDatabaseError(res, err);
     res.writeHead(500);
     return res.end(
       JSON.stringify({
@@ -231,45 +246,59 @@ export async function handleGetProfile(req, res) {
 // Update Current User Profile
 export async function handleUpdateProfile(req, res) {
   const userId = req.user?.userId;
-  const { fullName, bio, profilePicture } = req.body || {};
 
   if (!userId) {
     res.writeHead(401);
     return res.end(JSON.stringify({ error: "Unauthorized" }));
   }
 
+  let values;
+  try {
+    values = parseProfileUpdate(req.body || {}, config.CLOUDINARY_CLOUD_NAME);
+  } catch (error) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: error.message }));
+  }
+
   let connection;
   try {
     connection = await getConnection();
 
+    // check the cooldown in the write so concurrent requests cannot bypass it
     const sql = `
       UPDATE USERS
       SET FULL_NAME = COALESCE(:fullName, FULL_NAME),
-          BIO = COALESCE(:bio, BIO),
-          PROFILE_PICTURE = COALESCE(:profilePicture, PROFILE_PICTURE)
+          EMAIL = CASE WHEN :updateEmail = 1 THEN :email ELSE EMAIL END,
+          USERNAME = CASE WHEN :username <> LOWER(USERNAME) THEN :username ELSE USERNAME END,
+          USERNAME_CHANGED_AT = CASE WHEN :username <> LOWER(USERNAME)
+                                     THEN SYSTIMESTAMP ELSE USERNAME_CHANGED_AT END,
+          BIO = CASE WHEN :updateBio = 1 THEN :bio ELSE BIO END,
+          PROFILE_PICTURE = COALESCE(:profilePicture, PROFILE_PICTURE),
+          PHONE_VISIBILITY = COALESCE(:phoneVisibility, PHONE_VISIBILITY)
       WHERE USER_ID = :userId
+        AND (:username IS NULL OR :username = LOWER(USERNAME) OR USERNAME_CHANGED_AT IS NULL
+             OR USERNAME_CHANGED_AT + INTERVAL '15' DAY <= SYSTIMESTAMP)
     `;
 
-    const result = await connection.execute(sql, {
-      fullName: fullName || null,
-      bio: bio || null,
-      profilePicture: profilePicture || null,
-      userId,
-    });
-
-    await connection.commit();
+    const result = await connection.execute(sql, { ...values, userId }, { autoCommit: true });
 
     if (result.rowsAffected === 0) {
-      res.writeHead(404);
-      return res.end(
-        JSON.stringify({ error: "User not found or no changes made" }),
-      );
+      const account = await connection.execute("SELECT 1 FROM USERS WHERE USER_ID = :userId", { userId });
+      const exists = account.rows.length > 0;
+      res.writeHead(exists ? 409 : 404, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({
+        error: exists ? "You can change your username once every 15 days." : "User not found",
+      }));
     }
 
     res.writeHead(200);
     return res.end(JSON.stringify({ message: "Profile updated successfully" }));
   } catch (err) {
-    console.error("Update Profile Error:", err);
+    if (err.errorNum === 1) {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "That email address or username is already in use." }));
+    }
+    console.error("Update Profile Error:", err.code || err.name);
     if (connection) {
       try {
         await connection.rollback();
@@ -277,11 +306,11 @@ export async function handleUpdateProfile(req, res) {
         console.error("Rollback error:", rErr);
       }
     }
+    markDatabaseError(res, err);
     res.writeHead(500);
     return res.end(
       JSON.stringify({
         error: "Failed to update profile",
-        details: err.message,
       }),
     );
   } finally {
@@ -292,5 +321,40 @@ export async function handleUpdateProfile(req, res) {
         console.error("Connection close error:", err);
       }
     }
+  }
+}
+
+export async function handleBlockUser(req, res, targetId) {
+  const userId = Number(req.user.userId);
+  const blockedId = Number(targetId);
+  if (!Number.isSafeInteger(blockedId) || blockedId <= 0 || blockedId === userId) {
+    res.writeHead(400);
+    return res.end(JSON.stringify({ error: "Choose another user to block." }));
+  }
+
+  let connection;
+  try {
+    connection = await getConnection();
+    const result = await connection.execute(
+      `INSERT INTO BLOCKED_USER (USER_ID, BLOCKED_USER_ID)
+       SELECT :userId, USER_ID FROM USERS WHERE USER_ID = :blockedId`,
+      { userId, blockedId },
+      { autoCommit: true },
+    );
+    res.writeHead(result.rowsAffected ? 200 : 404);
+    return res.end(JSON.stringify(result.rowsAffected
+      ? { blocked: true }
+      : { error: "User not found." }));
+  } catch (error) {
+    if (error.errorNum === 1) {
+      res.writeHead(200);
+      return res.end(JSON.stringify({ blocked: true }));
+    }
+    console.error("Block user failed:", error.message);
+    markDatabaseError(res, error);
+    res.writeHead(500);
+    return res.end(JSON.stringify({ error: "Unable to block this user." }));
+  } finally {
+    if (connection) await connection.close().catch(console.error);
   }
 }
