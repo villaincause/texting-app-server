@@ -1,3 +1,4 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { phoneChangeOtp } from "../services/phoneChangeOtp.js";
@@ -71,6 +72,7 @@ export async function handlePhoneChange(req, res, verify) {
       return sendJson(res, 409, { error: "This number is already in use." });
     }
     console.error("Phone change failed:", error.code || error.name);
+    markDatabaseError(res, error);
     return sendJson(res, verify ? 500 : 503, {
       error: verify ? "Unable to change your phone number." : "Unable to send the code. Try again in a minute.",
     });

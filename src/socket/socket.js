@@ -1,6 +1,8 @@
 import { Server } from "socket.io";
+import oracledb from "oracledb";
 import { verifyToken } from "../utils/jwt.js";
 import {
+  markChatSeen,
   markMessageDelivered,
   markMessageSeen,
 } from "../services/messageStatus.service.js";
@@ -94,7 +96,7 @@ const setUserOffline = async (userId) => {
         WHERE USER_ID = :userId
       `,
       { userId: Number(userId) },
-      { outFormat: 4002 },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
     const row = result.rows?.[0];
@@ -192,6 +194,40 @@ export const initializeSocket = (server) => {
 
     const alreadyOnline = onlineUsers.has(userId);
     addUserSocket(userId, socket.id);
+    socket.join(`user_${userId}`);
+
+    socket.on("chat_seen", async (payload) => {
+      const chatId = Number(payload?.chatId);
+      const throughId = Number(payload?.throughId);
+      if (![chatId, throughId].every((id) => Number.isSafeInteger(id) && id > 0)) return;
+
+      let connection;
+      try {
+        connection = await getConnection();
+        const messageIds = await markChatSeen(connection, {
+          chatId,
+          userId,
+          throughId,
+        });
+        if (messageIds.length > 0) {
+          io.to(`chat_${chatId}`).emit("message_status", {
+            chatId,
+            messageIds,
+            userId,
+            status: "SEEN",
+          });
+          await notifyChatListChanged(connection, chatId);
+        }
+      } catch (error) {
+        console.error("[Socket] chat_seen error:", error);
+      } finally {
+        if (connection) {
+          await connection.close().catch((error) => {
+            console.error("[Socket] Failed to release chat seen connection:", error);
+          });
+        }
+      }
+    });
 
     if (!alreadyOnline) {
       await setUserOnline(userId);
@@ -350,6 +386,24 @@ export const getIO = () => {
 };
 
 export const getUserSockets = () => onlineUsers;
+
+// notify only current chat members, including devices outside the chat room
+export async function notifyChatListChanged(connection, chatId) {
+  try {
+    const { rows } = await connection.execute(
+      "SELECT USER_ID FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND LEFT_AT IS NULL",
+      { chatId },
+      { outFormat: 4002 },
+    );
+    if (rows.length) {
+      getIO()
+        .to(rows.map(({ USER_ID }) => `user_${USER_ID}`))
+        .emit("chat_list_changed");
+    }
+  } catch (error) {
+    console.warn("[Socket] Chat list update failed:", error.message);
+  }
+}
 
 export const isUserOnline = (userId) => {
   return onlineUsers.has(Number(userId));

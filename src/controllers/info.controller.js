@@ -1,7 +1,8 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from 'oracledb';
 import { getConnection } from '../config/database.js';
 import { createAndSendNotification } from '../services/notification.service.js';
-import { getIO } from '../socket/socket.js';
+import { getIO, notifyChatListChanged } from '../socket/socket.js';
 import { encryptText } from '../utils/encryption.js';
 
 // Helper function to check user role in a chat
@@ -228,6 +229,7 @@ export async function handleGetNotices(req, res, chatId) {
     return res.end(JSON.stringify({ notices: Array.from(noticesMap.values()) }));
   } catch (err) {
     console.error('Fetch Notices Error:', err);
+    markDatabaseError(res, err);
     res.writeHead(500, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ error: 'Failed to fetch notices' }));
   } finally {
@@ -317,6 +319,7 @@ export async function handleCreateNotice(req, res, chatId) {
     try {
       const io = getIO();
       io.to(`chat_${chatId}`).emit('receive_message', messagePayload);
+      await notifyChatListChanged(connection, chatId);
       io.to(`chat_${chatId}`).emit('group_pinned_update', {
         chatId: Number(chatId),
         type: 'NOTICE',
@@ -373,6 +376,7 @@ export async function handleCreateNotice(req, res, chatId) {
         await connection.rollback();
       } catch (e) {}
     }
+    markDatabaseError(res, err);
     res.writeHead(500, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ error: 'Failed to create notice' }));
   } finally {
@@ -452,6 +456,7 @@ export async function handleGetAssignments(req, res, chatId) {
     );
   } catch (err) {
     console.error('Fetch Assignments Error:', err);
+    markDatabaseError(res, err);
     res.writeHead(500, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ error: 'Failed to fetch assignments' }));
   } finally {
@@ -560,6 +565,7 @@ export async function handleCreateAssignment(req, res, chatId) {
     try {
       const io = getIO();
       io.to(`chat_${chatId}`).emit('receive_message', messagePayload);
+      await notifyChatListChanged(connection, chatId);
       io.to(`chat_${chatId}`).emit('group_pinned_update', {
         chatId: Number(chatId),
         type: 'ASSIGNMENT',
@@ -616,6 +622,7 @@ export async function handleCreateAssignment(req, res, chatId) {
         await connection.rollback();
       } catch (e) {}
     }
+    markDatabaseError(res, err);
     res.writeHead(500, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ error: 'Failed to create assignment' }));
   } finally {
@@ -701,6 +708,7 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
         await connection.rollback();
       } catch (e) {}
     }
+    markDatabaseError(res, err);
     res.writeHead(500, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ error: 'Failed to submit assignment' }));
   } finally {
@@ -774,6 +782,7 @@ export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
     return res.end(JSON.stringify({ submissions }));
   } catch (err) {
     console.error('Fetch Submissions Error:', err);
+    markDatabaseError(res, err);
     res.writeHead(500, { 'Content-Type': 'application/json' });
     return res.end(
       JSON.stringify({ error: 'Failed to fetch assignment submissions' })

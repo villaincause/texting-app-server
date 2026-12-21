@@ -1,3 +1,4 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { visiblePhoneSql } from "../utils/phonePrivacy.js";
@@ -81,6 +82,7 @@ export async function handleGetContacts(req, res) {
     console.error("Get Contacts Error:", err);
 
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500, { "Content-Type": "application/json" });
       return res.end(
         JSON.stringify({
@@ -249,6 +251,7 @@ export async function handleSyncContacts(req, res) {
     }
 
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500, { "Content-Type": "application/json" });
 
       return res.end(

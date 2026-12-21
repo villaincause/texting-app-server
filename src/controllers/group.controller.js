@@ -1,3 +1,4 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from 'oracledb';
 import { getConnection } from '../config/database.js';
 
@@ -86,6 +87,7 @@ export const createGroup = async (req, res, body, userId) => {
     return sendResponse(res, 201, { message: 'Group created successfully', chatId });
   } catch (err) {
     if (conn) await conn.rollback();
+    markDatabaseError(res, err);
     return sendResponse(res, 500, { error: err.message });
   } finally {
     if (conn) await conn.close();
@@ -139,6 +141,7 @@ export const addGroupMember = async (req, res, body, userId, chatId) => {
 
     return sendResponse(res, 200, { message: 'Member added successfully' });
   } catch (err) {
+    markDatabaseError(res, err);
     return sendResponse(res, 500, { error: err.message });
   } finally {
     if (conn) await conn.close();
@@ -187,6 +190,7 @@ export const createAssignment = async (req, res, body, userId, chatId) => {
     const assignmentId = result.outBinds.assignmentId[0];
     return sendResponse(res, 201, { message: 'Assignment created successfully', assignmentId });
   } catch (err) {
+    markDatabaseError(res, err);
     return sendResponse(res, 500, { error: err.message });
   } finally {
     if (conn) await conn.close();
@@ -244,6 +248,7 @@ export const submitAssignment = async (req, res, body, userId, assignmentId) => 
 
     return sendResponse(res, 201, { message: 'Assignment submitted successfully' });
   } catch (err) {
+    markDatabaseError(res, err);
     return sendResponse(res, 500, { error: err.message });
   } finally {
     if (conn) await conn.close();
@@ -281,6 +286,7 @@ export const toggleAssignmentLock = async (req, res, body, userId, assignmentId)
 
     return sendResponse(res, 200, { message: `Assignment status updated to locked=${isLocked}` });
   } catch (err) {
+    markDatabaseError(res, err);
     return sendResponse(res, 500, { error: err.message });
   } finally {
     if (conn) await conn.close();
@@ -310,6 +316,7 @@ export const getAssignmentSubmissions = async (req, res, userId, assignmentId) =
 
     return sendResponse(res, 200, { submissions: result.rows });
   } catch (err) {
+    markDatabaseError(res, err);
     return sendResponse(res, 500, { error: err.message });
   } finally {
     if (conn) await conn.close();

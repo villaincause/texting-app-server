@@ -1,3 +1,4 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import bcrypt from "bcrypt";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
@@ -83,6 +84,7 @@ export async function handleCheckPhone(req, res) {
   } catch (err) {
     console.error("Check Phone Error:", err);
 
+    markDatabaseError(res, err);
     return sendJson(res, 500, {
       error: "Failed to check phone number",
     });
@@ -140,6 +142,7 @@ export async function handleSendOtp(req, res) {
   } catch (err) {
     console.error("Send OTP Error:", err);
 
+    markDatabaseError(res, err);
     return sendJson(res, 500, {
       error: "Failed to process phone number",
     });
@@ -188,6 +191,7 @@ export async function handleCheckUsername(req, res) {
   } catch (error) {
     console.error("Check username error:", error);
 
+    markDatabaseError(res, error);
     return sendJson(res, 500, {
       message: "Unable to check username",
     });
@@ -235,6 +239,7 @@ export async function handleVerifyOtp(req, res) {
   } catch (error) {
     console.error("Verify OTP Error:", error);
 
+    markDatabaseError(res, error);
     return sendJson(res, 500, {
       error: "Failed to verify OTP",
     });
@@ -445,6 +450,7 @@ export async function handleRegister(req, res) {
       }
     }
 
+    markDatabaseError(res, err);
     return sendJson(res, 500, {
       error: "Failed to register user",
     });
@@ -572,6 +578,7 @@ export async function handleLogin(req, res) {
       }
     }
 
+    markDatabaseError(res, err);
     return sendJson(res, 500, {
       error: "Failed to process login",
     });

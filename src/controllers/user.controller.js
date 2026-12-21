@@ -1,3 +1,4 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { config } from "../config/env.js";
 import { getConnection } from "../config/database.js";
@@ -64,6 +65,7 @@ export async function handleGetAllUsers(req, res) {
     return res.end(JSON.stringify({ users }));
   } catch (err) {
     console.error("Get All Users Error:", err);
+    markDatabaseError(res, err);
     res.writeHead(500, { "Content-Type": "application/json" });
     return res.end(
       JSON.stringify({
@@ -139,6 +141,7 @@ export async function handleGetUserById(req, res, targetUserId) {
     );
   } catch (err) {
     console.error("Get User By ID Error:", err);
+    markDatabaseError(res, err);
     res.writeHead(500);
     return res.end(
       JSON.stringify({
@@ -219,6 +222,7 @@ export async function handleGetProfile(req, res) {
     );
   } catch (err) {
     console.error("Get Profile Error:", err);
+    markDatabaseError(res, err);
     res.writeHead(500);
     return res.end(
       JSON.stringify({
@@ -300,6 +304,7 @@ export async function handleUpdateProfile(req, res) {
         console.error("Rollback error:", rErr);
       }
     }
+    markDatabaseError(res, err);
     res.writeHead(500);
     return res.end(
       JSON.stringify({

@@ -1,7 +1,8 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { createAndSendNotification } from "../services/notification.service.js";
-import { getIO, getUserSockets } from "../socket/socket.js";
+import { getIO, getUserSockets, notifyChatListChanged } from "../socket/socket.js";
 import { destroyCloudinaryAssets } from "../utils/cloudinary.delete.js";
 import { decryptText, encryptText } from "../utils/encryption.js";
 import { decodeChatMessageText, isWallpaperNotice, WALLPAPER_CHANGE_TYPE } from "../utils/wallpaperActivity.js";
@@ -199,6 +200,7 @@ export async function handleSendMessage(req, res) {
     try {
       io = getIO();
       io.to(`chat_${chatId}`).emit("receive_message", messagePayload);
+      await notifyChatListChanged(connection, chatId);
     } catch (socketErr) {
       console.warn("Socket broadcast warning:", socketErr.message);
     }
@@ -264,6 +266,7 @@ export async function handleSendMessage(req, res) {
       } catch {}
     }
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(JSON.stringify({ error: "Failed to send message" }));
     }
@@ -366,6 +369,11 @@ export async function handleGetMessages(req, res, chatId) {
           m.IS_EDITED,
           m.DELETED_FOR_ALL,
           m.SENT_AT,
+          CASE WHEN m.SENDER_ID = :userId AND EXISTS (
+            SELECT 1 FROM MESSAGE_STATUS receipt
+            WHERE receipt.MESSAGE_ID = m.MESSAGE_ID
+              AND receipt.USER_ID <> m.SENDER_ID AND receipt.STATUS = 'SEEN'
+          ) THEN 'SEEN' ELSE 'SENT' END AS MESSAGE_STATUS,
           CASE WHEN sm.STAR_ID IS NOT NULL THEN 'Y' ELSE 'N' END AS IS_STARRED
         FROM MESSAGE m
         JOIN USERS u ON m.SENDER_ID = u.USER_ID
@@ -458,6 +466,7 @@ export async function handleGetMessages(req, res, chatId) {
   } catch (err) {
     console.error("Fetch Messages Error:", err);
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(JSON.stringify({ error: "Failed to retrieve messages" }));
     }
@@ -574,6 +583,7 @@ export async function handleEditMessage(req, res, messageId) {
       } catch {}
     }
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(JSON.stringify({ error: "Failed to edit message" }));
     }
@@ -662,6 +672,7 @@ export async function handleToggleStarMessage(req, res, messageId) {
       } catch {}
     }
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(JSON.stringify({ error: "Failed to star message" }));
     }
@@ -851,6 +862,7 @@ export async function handleDeleteMessage(req, res, messageId) {
       } catch {}
     }
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(JSON.stringify({ error: "Failed to delete message" }));
     }

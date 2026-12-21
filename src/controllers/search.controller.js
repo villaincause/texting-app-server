@@ -1,3 +1,4 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { visiblePhoneSql } from "../utils/phonePrivacy.js";
@@ -112,6 +113,7 @@ export const searchAll = async (req, res, userId) => {
     );
   } catch (err) {
     console.error("Error performing search:", err);
+    markDatabaseError(res, err);
     res.writeHead(500, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "Failed to perform search" }));
   } finally {

@@ -1,7 +1,8 @@
+import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { visiblePhoneSql } from "../utils/phonePrivacy.js";
-import { getIO } from "../socket/socket.js";
+import { getIO, notifyChatListChanged } from "../socket/socket.js";
 import { decryptText } from "../utils/encryption.js";
 import {
   decodeChatMessageText,
@@ -106,6 +107,7 @@ export async function handleCreateOrGetDirectChat(req, res) {
       } catch {}
     }
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(
         JSON.stringify({ error: "Failed to create or retrieve chat session" }),
@@ -157,6 +159,25 @@ export async function handleGetUserChats(req, res) {
         lm.MESSAGE_TYPE AS LAST_MESSAGE_TYPE,
         lm.SENT_AT AS LAST_MESSAGE_SENT_AT,
         lm.SENDER_ID AS LAST_MESSAGE_SENDER_ID,
+        CASE WHEN EXISTS (
+          SELECT 1 FROM MESSAGE_STATUS ms
+          WHERE ms.MESSAGE_ID = lm.MESSAGE_ID
+            AND ms.USER_ID <> lm.SENDER_ID AND ms.STATUS = 'SEEN'
+        ) THEN 1 ELSE 0 END AS LAST_MESSAGE_SEEN,
+        (SELECT COUNT(*) FROM MESSAGE unread
+         WHERE unread.CHAT_ID = c.CHAT_ID AND unread.SENDER_ID <> :userId
+           AND unread.SENT_AT >= cm.JOINED_AT
+           AND NVL(unread.DELETED_FOR_ALL, 'N') <> 'Y'
+           AND NOT EXISTS (
+             SELECT 1 FROM MESSAGE_STATUS ms
+             WHERE ms.MESSAGE_ID = unread.MESSAGE_ID AND ms.USER_ID = :userId
+               AND ms.STATUS = 'SEEN'
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM MESSAGE_DELETE md
+             WHERE md.MESSAGE_ID = unread.MESSAGE_ID AND md.USER_ID = :userId
+           )
+        ) AS UNREAD_COUNT,
         u.USER_ID AS OTHER_USER_ID,
         u.USERNAME AS OTHER_USERNAME,
         u.FULL_NAME AS OTHER_FULL_NAME,
@@ -175,15 +196,19 @@ export async function handleGetUserChats(req, res) {
           SENT_AT,
           SENDER_ID,
           ROW_NUMBER() OVER (PARTITION BY CHAT_ID ORDER BY SENT_AT DESC, MESSAGE_ID DESC) AS RN
-        FROM MESSAGE
+        FROM MESSAGE m
+        WHERE NOT EXISTS (
+          SELECT 1 FROM MESSAGE_DELETE md
+          WHERE md.MESSAGE_ID = m.MESSAGE_ID AND md.USER_ID = :userId
+        )
       ) lm ON lm.CHAT_ID = c.CHAT_ID AND lm.RN = 1
       LEFT JOIN CHAT_MEMBER cm2 
         ON c.CHAT_ID = cm2.CHAT_ID 
         AND cm2.USER_ID != :userId 
         AND c.CHAT_TYPE = 'DIRECT'
       LEFT JOIN USERS u ON cm2.USER_ID = u.USER_ID
-      WHERE cm.USER_ID = :userId
-      ORDER BY NVL(lm.SENT_AT, c.CREATED_AT) DESC
+      WHERE cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
+      ORDER BY NVL(lm.SENT_AT, c.CREATED_AT) DESC, lm.MESSAGE_ID DESC NULLS LAST, c.CHAT_ID DESC
     `;
 
     const result = await connection.execute(
@@ -310,6 +335,7 @@ export async function handleGetUserChats(req, res) {
       err?.message || err,
     );
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(JSON.stringify({ error: "Failed to fetch user chats" }));
     }
@@ -377,6 +403,7 @@ export async function handleGetGroupMembers(req, res, chatId) {
   } catch (err) {
     console.error("Get Group Members Error:", err);
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(
         JSON.stringify({ error: "Failed to fetch group members" }),
@@ -534,6 +561,7 @@ export async function handleAddGroupMember(req, res, chatId) {
       } catch {}
     }
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(
         JSON.stringify({ error: "Failed to add member(s) to group" }),
@@ -669,6 +697,7 @@ export async function handleLeaveGroup(req, res, chatId) {
       } catch {}
     }
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(JSON.stringify({ error: "Failed to exit group" }));
     }
@@ -832,6 +861,7 @@ export async function handleGetChatSharedResources(req, res, chatId) {
   } catch (err) {
     console.error("Shared Resources Error:", err);
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(
         JSON.stringify({
@@ -978,6 +1008,7 @@ export async function handleGetStarredMessages(req, res, chatId) {
   } catch (err) {
     console.error("Get Starred Messages Error:", err);
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(
         JSON.stringify({ error: "Failed to load starred messages" }),
@@ -1080,6 +1111,7 @@ export async function handleUpdateChatWallpaper(req, res, chatId) {
       await connection.commit();
 
       try {
+        await notifyChatListChanged(connection, numericChatId);
         const room = getIO().to(`chat_${numericChatId}`);
         room.emit("chat_wallpaper_updated", { chatId: numericChatId, wallpaper });
         room.emit("receive_message", {
@@ -1104,6 +1136,7 @@ export async function handleUpdateChatWallpaper(req, res, chatId) {
   } catch (err) {
     console.error("Update wallpaper error:", err);
     if (!res.headersSent) {
+      markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(
         JSON.stringify({ error: "Failed to update chat wallpaper." }),
