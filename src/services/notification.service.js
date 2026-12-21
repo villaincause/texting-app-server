@@ -1,6 +1,8 @@
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
+import { config } from "../config/env.js";
 import { getIO, getUserSockets } from "../socket/socket.js";
+import { buildExpoPushMessage } from "../utils/expoPushMessage.js";
 
 export const isChatMuted = async (userId, chatId) => {
   if (!chatId) return false;
@@ -31,39 +33,30 @@ export const isChatMuted = async (userId, chatId) => {
   }
 };
 
-async function sendExpoPushNotifications(tokens, payload, conn = null) {
-  const validTokens = [...new Set(tokens)].filter(
-    (t) =>
-      typeof t === "string" &&
-      (t.startsWith("ExponentPushToken[") || t.startsWith("ExpoPushToken[")),
+async function sendExpoPushNotifications(devices, payload, conn = null) {
+  const validDevices = devices.filter(
+    ({ token }) =>
+      typeof token === "string" &&
+      (token.startsWith("ExponentPushToken[") ||
+        token.startsWith("ExpoPushToken[")),
   );
 
-  if (validTokens.length === 0) {
-    console.warn("[Push Dispatch] No valid Expo push tokens found:", tokens);
+  if (validDevices.length === 0) {
+    console.warn("[Push Dispatch] No valid Expo push tokens found.");
     return;
   }
 
   // Send each token individually so tokens from different Expo projects
   // never trigger PUSH_TOO_MANY_EXPERIENCE_IDS and block valid devices
   await Promise.allSettled(
-    validTokens.map(async (to) => {
-      const message = {
-        to,
-        sound: "default",
-        title: payload.title,
-        body: payload.body,
-        priority: "high",
-        channelId: "messages",
-        categoryId: payload.categoryId || "CHAT_MESSAGE",
-        data: {
-          notificationId: payload.notificationId,
-          type: payload.type,
-          chatId: payload.chatId,
-          assignmentId: payload.assignmentId,
-        },
-      };
-
+    validDevices.map(async (device) => {
+      const { token: to } = device;
       try {
+        const message = buildExpoPushMessage(
+          device,
+          payload,
+          config.CLOUDINARY_CLOUD_NAME,
+        );
         const response = await fetch("https://exp.host/--/api/v2/push/send", {
           method: "POST",
           headers: {
@@ -113,6 +106,7 @@ export const createAndSendNotification = async (
     body,
     chatId = null,
     assignmentId = null,
+    senderProfilePicture = null,
   },
 ) => {
   let conn;
@@ -183,25 +177,29 @@ export const createAndSendNotification = async (
 
     // 2. Dispatch OS push notification (with Reply & Mute actions when chatId exists)
     const tokenRes = await conn.execute(
-      `SELECT DISTINCT FCM_TOKEN
+      `SELECT FCM_TOKEN,
+              MAX(CASE WHEN LOWER(TRIM(DEVICE_TYPE)) = 'android' THEN 1 ELSE 0 END) AS IS_ANDROID
        FROM USER_DEVICE
-       WHERE USER_ID = :userId AND FCM_TOKEN IS NOT NULL`,
+       WHERE USER_ID = :userId AND FCM_TOKEN IS NOT NULL
+       GROUP BY FCM_TOKEN`,
       { userId: Number(userId) },
     );
 
-    const tokens = (tokenRes.rows || [])
-      .map((r) => r.FCM_TOKEN ?? r[0])
-      .filter(Boolean);
+    const devices = (tokenRes.rows || []).map((row) => ({
+      token: row.FCM_TOKEN ?? row[0],
+      isAndroid: (row.IS_ANDROID ?? row[1]) === 1,
+    }));
 
     console.log(
-      `[Push Dispatch] userId=${userId}, tokensFound=${tokens.length}`,
+      `[Push Dispatch] userId=${userId}, tokensFound=${devices.length}`,
     );
 
-    if (tokens.length > 0) {
+    if (devices.length > 0) {
       await sendExpoPushNotifications(
-        tokens,
+        devices,
         {
           ...notificationPayload,
+          senderProfilePicture,
           categoryId: chatId && !assignmentId ? "CHAT_MESSAGE" : "GENERAL",
         },
         conn,

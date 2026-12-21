@@ -71,8 +71,17 @@ export async function handleSendMessage(req, res) {
     connection = await getConnection();
 
     const memberCheckSql = `
-      SELECT 1 FROM CHAT_MEMBER 
-      WHERE CHAT_ID = :chatId AND USER_ID = :senderId
+      SELECT 1 FROM CHAT_MEMBER cm
+      JOIN CHAT c ON c.CHAT_ID = cm.CHAT_ID
+      WHERE cm.CHAT_ID = :chatId AND cm.USER_ID = :senderId
+        AND cm.LEFT_AT IS NULL
+        AND (c.CHAT_TYPE <> 'DIRECT' OR NOT EXISTS (
+          SELECT 1 FROM CHAT_MEMBER peer
+          JOIN BLOCKED_USER b ON
+            (b.USER_ID = :senderId AND b.BLOCKED_USER_ID = peer.USER_ID)
+            OR (b.USER_ID = peer.USER_ID AND b.BLOCKED_USER_ID = :senderId)
+          WHERE peer.CHAT_ID = cm.CHAT_ID AND peer.USER_ID <> :senderId
+        ))
     `;
     const memberResult = await connection.execute(memberCheckSql, {
       chatId,
@@ -83,7 +92,7 @@ export async function handleSendMessage(req, res) {
       if (!res.headersSent) {
         res.writeHead(403);
         return res.end(
-          JSON.stringify({ error: "You are not a member of this chat" }),
+          JSON.stringify({ error: "You can't send messages to this chat." }),
         );
       }
       return;
@@ -241,6 +250,7 @@ export async function handleSendMessage(req, res) {
           title: notifTitle,
           body: previewBody,
           chatId: Number(chatId),
+          senderProfilePicture: senderInfo.PROFILE_PICTURE,
         }).catch((nErr) =>
           console.warn("Recipient notification error:", nErr.message),
         );

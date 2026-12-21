@@ -177,7 +177,8 @@ export async function handleGetProfile(req, res) {
       SELECT USER_ID, USERNAME, EMAIL, PHONE_NUMBER, FULL_NAME, PHONE_VISIBILITY,
              CASE WHEN USERNAME_CHANGED_AT + INTERVAL '15' DAY > SYSTIMESTAMP
                   THEN USERNAME_CHANGED_AT + INTERVAL '15' DAY END AS NEXT_USERNAME_CHANGE,
-             PROFILE_PICTURE, BIO, ACCOUNT_STATUS, CREATED_AT, LAST_SEEN
+             PROFILE_PICTURE, BIO, ACCOUNT_STATUS, CREATED_AT, LAST_SEEN,
+             TO_CHAR(DATE_OF_BIRTH, 'YYYY-MM-DD') AS BIRTHDAY
       FROM USERS
       WHERE USER_ID = :userId
     `;
@@ -215,6 +216,7 @@ export async function handleGetProfile(req, res) {
           accountStatus: user.ACCOUNT_STATUS,
           phoneVisibility: user.PHONE_VISIBILITY,
           nextUsernameChange: formatDate(user.NEXT_USERNAME_CHANGE),
+          birthday: user.BIRTHDAY || null,
           createdAt: formatDate(user.CREATED_AT),
           lastSeen: formatDate(user.LAST_SEEN),
         },
@@ -270,7 +272,7 @@ export async function handleUpdateProfile(req, res) {
           USERNAME = CASE WHEN :username <> LOWER(USERNAME) THEN :username ELSE USERNAME END,
           USERNAME_CHANGED_AT = CASE WHEN :username <> LOWER(USERNAME)
                                      THEN SYSTIMESTAMP ELSE USERNAME_CHANGED_AT END,
-          BIO = COALESCE(:bio, BIO),
+          BIO = CASE WHEN :updateBio = 1 THEN :bio ELSE BIO END,
           PROFILE_PICTURE = COALESCE(:profilePicture, PROFILE_PICTURE),
           PHONE_VISIBILITY = COALESCE(:phoneVisibility, PHONE_VISIBILITY)
       WHERE USER_ID = :userId
@@ -319,5 +321,40 @@ export async function handleUpdateProfile(req, res) {
         console.error("Connection close error:", err);
       }
     }
+  }
+}
+
+export async function handleBlockUser(req, res, targetId) {
+  const userId = Number(req.user.userId);
+  const blockedId = Number(targetId);
+  if (!Number.isSafeInteger(blockedId) || blockedId <= 0 || blockedId === userId) {
+    res.writeHead(400);
+    return res.end(JSON.stringify({ error: "Choose another user to block." }));
+  }
+
+  let connection;
+  try {
+    connection = await getConnection();
+    const result = await connection.execute(
+      `INSERT INTO BLOCKED_USER (USER_ID, BLOCKED_USER_ID)
+       SELECT :userId, USER_ID FROM USERS WHERE USER_ID = :blockedId`,
+      { userId, blockedId },
+      { autoCommit: true },
+    );
+    res.writeHead(result.rowsAffected ? 200 : 404);
+    return res.end(JSON.stringify(result.rowsAffected
+      ? { blocked: true }
+      : { error: "User not found." }));
+  } catch (error) {
+    if (error.errorNum === 1) {
+      res.writeHead(200);
+      return res.end(JSON.stringify({ blocked: true }));
+    }
+    console.error("Block user failed:", error.message);
+    markDatabaseError(res, error);
+    res.writeHead(500);
+    return res.end(JSON.stringify({ error: "Unable to block this user." }));
+  } finally {
+    if (connection) await connection.close().catch(console.error);
   }
 }

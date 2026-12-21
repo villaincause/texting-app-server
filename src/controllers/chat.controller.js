@@ -2,6 +2,7 @@ import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { visiblePhoneSql } from "../utils/phonePrivacy.js";
+import { matchesChatCategory } from "../utils/chatCategory.js";
 import { getIO, isUserOnline, notifyChatListChanged } from "../socket/socket.js";
 import { decryptText } from "../utils/encryption.js";
 import {
@@ -141,6 +142,7 @@ export async function handleGetUserChats(req, res) {
     .trim()
     .toLowerCase();
   const requestedId = parsedUrl.searchParams.get("chatId");
+  const category = parsedUrl.searchParams.get("category") || "all";
   const chatId = Number(requestedId);
   if (requestedId !== null && (!Number.isSafeInteger(chatId) || chatId <= 0)) {
     res.writeHead(400);
@@ -156,6 +158,7 @@ export async function handleGetUserChats(req, res) {
         c.CHAT_ID,
         c.CHAT_TYPE,
         c.TITLE,
+        cm.ROLE AS MY_ROLE,
         c.WALLPAPER,
         c.CREATED_AT,
         CASE WHEN c.CHAT_TYPE = 'GROUP' THEN (
@@ -254,6 +257,7 @@ export async function handleGetUserChats(req, res) {
     const allFormattedChats = [];
 
     for (const row of result.rows || []) {
+      if (!matchesChatCategory(row, category)) continue;
       const chatKey = String(row.CHAT_ID);
       if (seenChatIds.has(chatKey)) continue;
       seenChatIds.add(chatKey);

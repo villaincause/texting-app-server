@@ -36,6 +36,7 @@ export function parseProfileUpdate(body, cloudName) {
     updateEmail: email === undefined ? 0 : 1,
     username: username?.toLowerCase() || null,
     bio: bio || null,
+    updateBio: bio === undefined ? 0 : 1,
     profilePicture: profilePicture || null,
     phoneVisibility: phoneVisibility || null,
   };

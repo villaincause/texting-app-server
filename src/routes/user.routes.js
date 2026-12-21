@@ -4,6 +4,7 @@ import {
   handleGetProfile,
   handleUpdateProfile,
   handleGetUserById,
+  handleBlockUser,
   handleGetAllUsers // <-- Add this controller function
 } from '../controllers/user.controller.js';
 
@@ -19,6 +20,12 @@ export async function handleUserRoutes(req, res) {
   // Verify Auth
   const user = authenticateToken(req, res);
   if (!user) return true; // Handled by auth middleware (401 response)
+
+  const block = pathname.match(/^\/api\/user\/(\d+)\/block\/?$/);
+  if (block && req.method === "POST") {
+    await handleBlockUser(req, res, block[1]);
+    return true;
+  }
 
   if (req.method === 'POST' &&
       ['/api/user/profile/phone/send', '/api/user/profile/phone/verify'].includes(pathname)) {
