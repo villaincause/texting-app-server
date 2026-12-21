@@ -125,7 +125,6 @@ const getUserPresence = async (userId) => {
       `
         SELECT
           USER_ID,
-          IS_ONLINE,
           LAST_SEEN
         FROM USERS
         WHERE USER_ID = :userId
@@ -142,7 +141,7 @@ const getUserPresence = async (userId) => {
 
     return {
       userId: Number(row.USER_ID),
-      status: row.IS_ONLINE === "Y" ? "ONLINE" : "OFFLINE",
+      status: isUserOnline(row.USER_ID) ? "ONLINE" : "OFFLINE",
       lastSeen: row.LAST_SEEN ? new Date(row.LAST_SEEN).toISOString() : null,
     };
   } catch (error) {

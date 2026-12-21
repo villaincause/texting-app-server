@@ -608,7 +608,8 @@ export async function handleToggleStarMessage(req, res, messageId) {
       `SELECT m.CHAT_ID
        FROM MESSAGE m
        JOIN CHAT_MEMBER cm ON cm.CHAT_ID = m.CHAT_ID AND cm.USER_ID = :userId
-       WHERE m.MESSAGE_ID = :messageId AND m.DELETED_FOR_ALL = 'N'`,
+         AND cm.LEFT_AT IS NULL
+       WHERE m.MESSAGE_ID = :messageId AND NVL(m.DELETED_FOR_ALL, 'N') = 'N'`,
       { messageId: Number(messageId), userId: Number(userId) },
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );

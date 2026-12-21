@@ -2,7 +2,7 @@ import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { visiblePhoneSql } from "../utils/phonePrivacy.js";
-import { getIO, notifyChatListChanged } from "../socket/socket.js";
+import { getIO, isUserOnline, notifyChatListChanged } from "../socket/socket.js";
 import { decryptText } from "../utils/encryption.js";
 import {
   decodeChatMessageText,
@@ -140,6 +140,12 @@ export async function handleGetUserChats(req, res) {
   const search = (parsedUrl.searchParams.get("search") || "")
     .trim()
     .toLowerCase();
+  const requestedId = parsedUrl.searchParams.get("chatId");
+  const chatId = Number(requestedId);
+  if (requestedId !== null && (!Number.isSafeInteger(chatId) || chatId <= 0)) {
+    res.writeHead(400);
+    return res.end(JSON.stringify({ error: "Invalid chat ID" }));
+  }
 
   let connection;
   try {
@@ -152,6 +158,10 @@ export async function handleGetUserChats(req, res) {
         c.TITLE,
         c.WALLPAPER,
         c.CREATED_AT,
+        CASE WHEN c.CHAT_TYPE = 'GROUP' THEN (
+          SELECT COUNT(*) FROM CHAT_MEMBER counted_member
+          WHERE counted_member.CHAT_ID = c.CHAT_ID AND counted_member.LEFT_AT IS NULL
+        ) END AS MEMBER_COUNT,
         gm.GROUP_TYPE,
         gm.DESCRIPTION AS GROUP_DESCRIPTION,
         lm.MESSAGE_ID AS LAST_MESSAGE_ID,
@@ -208,12 +218,13 @@ export async function handleGetUserChats(req, res) {
         AND c.CHAT_TYPE = 'DIRECT'
       LEFT JOIN USERS u ON cm2.USER_ID = u.USER_ID
       WHERE cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
+        ${requestedId === null ? "" : "AND c.CHAT_ID = :chatId"}
       ORDER BY NVL(lm.SENT_AT, c.CREATED_AT) DESC, lm.MESSAGE_ID DESC NULLS LAST, c.CHAT_ID DESC
     `;
 
     const result = await connection.execute(
       primarySql,
-      { userId },
+      requestedId === null ? { userId } : { userId, chatId },
       {
         outFormat: oracledb.OUT_FORMAT_OBJECT,
         fetchInfo: {
@@ -369,13 +380,16 @@ export async function handleGetGroupMembers(req, res, chatId) {
         u.FULL_NAME,
         ${visiblePhoneSql("u", "viewerId")} AS PHONE_NUMBER,
         u.PROFILE_PICTURE,
-        u.IS_ONLINE,
-        u.LAST_SEEN,
         cm.ROLE,
         cm.JOINED_AT
       FROM CHAT_MEMBER cm
       JOIN USERS u ON cm.USER_ID = u.USER_ID
-      WHERE cm.CHAT_ID = :chatId
+      WHERE cm.CHAT_ID = :chatId AND cm.LEFT_AT IS NULL
+        AND EXISTS (
+          SELECT 1 FROM CHAT_MEMBER viewer
+          WHERE viewer.CHAT_ID = cm.CHAT_ID AND viewer.USER_ID = :viewerId
+            AND viewer.LEFT_AT IS NULL
+        )
       ORDER BY CASE WHEN cm.ROLE IN ('OWNER', 'ADMIN') THEN 1 ELSE 2 END, u.FULL_NAME ASC
     `;
 
@@ -391,7 +405,7 @@ export async function handleGetGroupMembers(req, res, chatId) {
       fullName: m.FULL_NAME,
       phoneNumber: m.PHONE_NUMBER,
       profilePicture: m.PROFILE_PICTURE || null,
-      isOnline: m.IS_ONLINE === "Y" || Boolean(m.IS_ONLINE),
+      isOnline: isUserOnline(m.USER_ID),
       role: m.ROLE,
       joinedAt: m.JOINED_AT,
     }));
@@ -933,7 +947,12 @@ export async function handleGetStarredMessages(req, res, chatId) {
       JOIN USERS u ON m.SENDER_ID = u.USER_ID
       WHERE sm.USER_ID = :userId
         AND sm.CHAT_ID = :chatId
-        AND m.DELETED_FOR_ALL = 'N'
+        AND NVL(m.DELETED_FOR_ALL, 'N') = 'N'
+        AND EXISTS (
+          SELECT 1 FROM CHAT_MEMBER active_member
+          WHERE active_member.CHAT_ID = m.CHAT_ID AND active_member.USER_ID = :userId
+            AND active_member.LEFT_AT IS NULL
+        )
         ${cursorClause}
       ORDER BY sm.STAR_ID DESC
       FETCH FIRST :fetchLimit ROWS ONLY
