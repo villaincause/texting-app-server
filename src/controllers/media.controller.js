@@ -1,51 +1,9 @@
 import { markDatabaseError } from "../utils/database-error.js";
 import cloudinary from "../config/cloudinary.js";
-import { config } from "../config/env.js";
 
 const MAX_IMAGE_SIZE = 5 * 1024 * 1024; // 5 MB
 
 const ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
-
-// Existing Cloudinary signature endpoint.
-export const handleGenerateUploadSignature = async (req, res) => {
-  try {
-    const timestamp = Math.round(Date.now() / 1000);
-    const folder = "texting-app";
-
-    const signature = cloudinary.utils.api_sign_request(
-      {
-        timestamp,
-        folder,
-      },
-      config.CLOUDINARY_API_SECRET,
-    );
-
-    res.writeHead(200);
-
-    return res.end(
-      JSON.stringify({
-        success: true,
-        cloudName: config.CLOUDINARY_CLOUD_NAME,
-        apiKey: config.CLOUDINARY_API_KEY,
-        timestamp,
-        folder,
-        signature,
-      }),
-    );
-  } catch (error) {
-    console.error("Cloudinary signature error:", error);
-
-    markDatabaseError(res, error);
-    res.writeHead(500);
-
-    return res.end(
-      JSON.stringify({
-        success: false,
-        message: "Failed to generate upload signature.",
-      }),
-    );
-  }
-};
 
 // Stream/proxy media files with proper HTTP 206 byte-range support (iOS CoreMedia) & Cloudinary PDF ACL bypass
 export const handleGetMediaFile = async (req, res) => {
@@ -61,7 +19,10 @@ export const handleGetMediaFile = async (req, res) => {
       if (!res.headersSent) {
         res.writeHead(400);
         return res.end(
-          JSON.stringify({ success: false, message: "url parameter is required" }),
+          JSON.stringify({
+            success: false,
+            message: "url parameter is required",
+          }),
         );
       }
       return;
