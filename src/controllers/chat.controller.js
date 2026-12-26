@@ -1,3 +1,4 @@
+import { audienceFilter } from "../utils/groupRoles.js";
 import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
@@ -183,6 +184,7 @@ export async function handleGetUserChats(req, res) {
         ) THEN 1 ELSE 0 END AS LAST_MESSAGE_SEEN,
         (SELECT COUNT(*) FROM MESSAGE unread
          WHERE unread.CHAT_ID = c.CHAT_ID AND unread.SENDER_ID <> :userId
+           AND ${audienceFilter("MESSAGE", "unread.MESSAGE_ID")}
            AND unread.SENT_AT >= cm.JOINED_AT
            AND NVL(unread.DELETED_FOR_ALL, 'N') <> 'Y'
            AND NOT EXISTS (
@@ -208,7 +210,7 @@ export async function handleGetUserChats(req, res) {
       OUTER APPLY (
         SELECT m.MESSAGE_ID, m.MESSAGE_TEXT, m.MESSAGE_TYPE, m.SENT_AT, m.SENDER_ID
         FROM MESSAGE m
-        WHERE m.CHAT_ID = c.CHAT_ID AND NOT EXISTS (
+        WHERE m.CHAT_ID = c.CHAT_ID AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")} AND NOT EXISTS (
           SELECT 1 FROM MESSAGE_DELETE md
           WHERE md.MESSAGE_ID = m.MESSAGE_ID AND md.USER_ID = :userId
         )
@@ -749,6 +751,7 @@ export async function handleGetChatSharedResources(req, res, chatId) {
 
     const baseVisibilityFilter = `
       m.CHAT_ID = :chatId
+      AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")}
       AND m.DELETED_FOR_ALL = 'N'
       AND NOT EXISTS (
         SELECT 1 FROM MESSAGE_DELETE md
@@ -948,6 +951,7 @@ export async function handleGetStarredMessages(req, res, chatId) {
       JOIN USERS u ON m.SENDER_ID = u.USER_ID
       WHERE sm.USER_ID = :userId
         AND sm.CHAT_ID = :chatId
+        AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")}
         AND NVL(m.DELETED_FOR_ALL, 'N') = 'N'
         AND EXISTS (
           SELECT 1 FROM CHAT_MEMBER active_member

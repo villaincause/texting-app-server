@@ -22,15 +22,25 @@ function fitNotificationText(value, limit) {
 
 export async function saveGroupNotifications(
   conn,
-  { chatId, type, body, noticeId = null, assignmentId = null },
+  {
+    chatId,
+    type,
+    body,
+    noticeId = null,
+    assignmentId = null,
+    recipients = null,
+  },
 ) {
-  const { rows } = await conn.execute(
+  const { rows: members } = await conn.execute(
     `SELECT cm.USER_ID, c.TITLE
      FROM CHAT_MEMBER cm JOIN CHAT c ON c.CHAT_ID = cm.CHAT_ID
      WHERE cm.CHAT_ID = :chatId AND cm.LEFT_AT IS NULL`,
     { chatId },
     { autoCommit: false, outFormat: oracledb.OUT_FORMAT_OBJECT },
   );
+  const rows = recipients
+    ? members.filter(({ USER_ID }) => recipients.includes(Number(USER_ID)))
+    : members;
   if (!rows.length) return [];
 
   // save the notification for every active member in the same transaction as the post

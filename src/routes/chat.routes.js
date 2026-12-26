@@ -1,3 +1,4 @@
+import { handleGroupRoles } from "../controllers/groupRoles.controller.js";
 import { authenticateToken } from "../middleware/auth.js";
 import {
   updateGroupMember,
@@ -38,6 +39,23 @@ export async function handleChatRoutes(req, res) {
 
   const user = authenticateToken(req, res);
   if (!user) return true;
+
+  const roles = pathname.match(
+    /^\/api\/chats\/(\d+)\/roles(?:\/(members\/)?(\d+))?\/?$/,
+  );
+  if (
+    roles &&
+    (roles[3] ? req.method === "PATCH" : ["GET", "POST"].includes(req.method))
+  ) {
+    await handleGroupRoles(
+      req,
+      res,
+      Number(roles[1]),
+      roles[2] ? "member" : "role",
+      Number(roles[3]),
+    );
+    return true;
+  }
 
   const groupMatch = pathname.match(/^\/api\/chats\/(\d+)\/group\/?$/);
   if (groupMatch && req.method === "PATCH") {

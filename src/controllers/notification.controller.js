@@ -1,3 +1,4 @@
+import { audienceFilter } from "../utils/groupRoles.js";
 import { markDatabaseError } from "../utils/database-error.js";
 import { getConnection } from "../config/database.js";
 import { getIO } from "../socket/socket.js";
@@ -124,7 +125,7 @@ export async function getUnreadCounts(req, res, userId) {
     const { rows } = await conn.execute(
       `SELECT
         (SELECT COUNT(DISTINCT cm.CHAT_ID)
-         FROM CHAT_MEMBER cm JOIN MESSAGE m ON m.CHAT_ID = cm.CHAT_ID
+         FROM CHAT_MEMBER cm JOIN MESSAGE m ON m.CHAT_ID = cm.CHAT_ID AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")}
          WHERE cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
            AND m.SENDER_ID <> :userId AND m.SENT_AT >= cm.JOINED_AT
            AND NVL(m.DELETED_FOR_ALL, 'N') <> 'Y'

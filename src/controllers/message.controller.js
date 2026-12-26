@@ -1,3 +1,12 @@
+import {
+  audienceFilter,
+  GroupRoleError,
+  loadAudience,
+  postRoom,
+  resolveAudience,
+  respondRoleError,
+  saveAudience,
+} from "../utils/groupRoles.js";
 import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
@@ -93,6 +102,7 @@ export async function handleSendMessage(req, res) {
     isForwarded = false,
     attachments = [],
     clientMessageId = null,
+    roleId = null,
   } = req.body || {};
 
   if (!chatId) {
@@ -194,6 +204,37 @@ export async function handleSendMessage(req, res) {
         );
       }
       return;
+    }
+
+    let recipients = await resolveAudience(
+      connection,
+      chatId,
+      senderId,
+      roleId,
+    );
+    if (replyTo != null) {
+      const { rows } = await connection.execute(
+        `SELECT m.MESSAGE_ID FROM MESSAGE m WHERE m.MESSAGE_ID = :replyTo
+           AND m.CHAT_ID = :chatId AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID", ":senderId")}`,
+        { replyTo, chatId, senderId },
+      );
+      if (!rows.length)
+        throw new GroupRoleError(400, "This reply is unavailable.");
+      const originalAudience = await loadAudience(
+        connection,
+        "MESSAGE",
+        Number(replyTo),
+        chatId,
+      );
+      if (originalAudience) {
+        if (recipients?.some((id) => !originalAudience.includes(id))) {
+          throw new GroupRoleError(
+            400,
+            "Choose an audience that can see the original message.",
+          );
+        }
+        recipients ??= originalAudience;
+      }
     }
 
     const senderSql = `
@@ -349,6 +390,7 @@ export async function handleSendMessage(req, res) {
       { autoCommit: false },
     );
 
+    await saveAudience(connection, chatId, "MESSAGE", newMessageId, recipients);
     await connection.commit();
 
     const sentAt = new Date().toISOString();
@@ -376,7 +418,7 @@ export async function handleSendMessage(req, res) {
     let io = null;
     try {
       io = getIO();
-      io.to(`chat_${chatId}`).emit("receive_message", messagePayload);
+      postRoom(io, chatId, recipients).emit("receive_message", messagePayload);
     } catch (socketErr) {
       console.warn("Socket broadcast warning:", socketErr.message);
     }
@@ -403,7 +445,9 @@ export async function handleSendMessage(req, res) {
         { outFormat: oracledb.OUT_FORMAT_OBJECT },
       );
 
-      const members = recipientsRes.rows || [];
+      const members = recipientsRes.rows.filter(
+        ({ USER_ID }) => !recipients || recipients.includes(Number(USER_ID)),
+      );
       if (io && members.length) {
         const preview = {
           chatId: Number(chatId),
@@ -453,6 +497,7 @@ export async function handleSendMessage(req, res) {
       console.warn("Notification dispatch warning:", notifErr.message);
     }
   } catch (err) {
+    if (respondRoleError(res, err)) return;
     console.error("Send Message Error:", err);
     if (connection) {
       try {
@@ -501,7 +546,7 @@ export async function handleGetMessages(req, res, chatId) {
 
     const memberCheckSql = `
       SELECT 1 FROM CHAT_MEMBER 
-      WHERE CHAT_ID = :chatId AND USER_ID = :userId
+      WHERE CHAT_ID = :chatId AND USER_ID = :userId AND LEFT_AT IS NULL
     `;
     const memberResult = await connection.execute(memberCheckSql, {
       chatId,
@@ -521,6 +566,7 @@ export async function handleGetMessages(req, res, chatId) {
     const fetchLimit = limit + 1;
     let filterClause = `
       m.CHAT_ID = :chatId
+      AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")}
       AND NOT EXISTS (
         SELECT 1
         FROM MESSAGE_DELETE md
@@ -753,6 +799,12 @@ export async function handleEditMessage(req, res, messageId) {
       return;
     }
 
+    const recipients = await loadAudience(
+      connection,
+      "MESSAGE",
+      Number(messageId),
+      row.CHAT_ID,
+    );
     const mentionMembers =
       row.IS_FORWARDED !== "Y" && trimmedText.includes("@")
         ? await loadMentionMembers(connection, row.CHAT_ID, userId)
@@ -806,7 +858,7 @@ export async function handleEditMessage(req, res, messageId) {
 
     try {
       const io = getIO();
-      io.to(`chat_${row.CHAT_ID}`).emit("message_edited", payload);
+      postRoom(io, row.CHAT_ID, recipients).emit("message_edited", payload);
     } catch {}
 
     if (!res.headersSent) {
@@ -815,7 +867,8 @@ export async function handleEditMessage(req, res, messageId) {
     }
 
     const newRecipients = [...mentions.recipientIds].filter(
-      (id) => !previousRecipients.has(id),
+      (id) =>
+        !previousRecipients.has(id) && (!recipients || recipients.includes(id)),
     );
     if (newRecipients.length) {
       const sender = mentionMembers.find(
@@ -868,7 +921,7 @@ export async function handleToggleStarMessage(req, res, messageId) {
        FROM MESSAGE m
        JOIN CHAT_MEMBER cm ON cm.CHAT_ID = m.CHAT_ID AND cm.USER_ID = :userId
          AND cm.LEFT_AT IS NULL
-       WHERE m.MESSAGE_ID = :messageId AND NVL(m.DELETED_FOR_ALL, 'N') = 'N'`,
+       WHERE m.MESSAGE_ID = :messageId AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")} AND NVL(m.DELETED_FOR_ALL, 'N') = 'N'`,
       { messageId: Number(messageId), userId: Number(userId) },
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
@@ -983,8 +1036,8 @@ export async function handleDeleteMessage(req, res, messageId) {
       `SELECT m.MESSAGE_ID, m.CHAT_ID, m.SENDER_ID, m.DELETED_FOR_ALL
        FROM MESSAGE m
        JOIN CHAT_MEMBER cm
-         ON cm.CHAT_ID = m.CHAT_ID AND cm.USER_ID = :userId
-       WHERE m.MESSAGE_ID = :messageId`,
+         ON cm.CHAT_ID = m.CHAT_ID AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
+       WHERE m.MESSAGE_ID = :messageId AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")}`,
       { messageId: targetMessageId, userId },
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
@@ -1094,7 +1147,11 @@ export async function handleDeleteMessage(req, res, messageId) {
     // 4. Broadcast deletion to all participants in the chat room
     try {
       const io = getIO();
-      io.to(`chat_${chatId}`).emit("message_deleted", {
+      postRoom(
+        io,
+        chatId,
+        await loadAudience(connection, "MESSAGE", targetMessageId, chatId),
+      ).emit("message_deleted", {
         chatId,
         messageId: targetMessageId,
         mode: "everyone",

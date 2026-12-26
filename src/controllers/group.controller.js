@@ -1,3 +1,4 @@
+import { audienceFilter } from "../utils/groupRoles.js";
 import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
@@ -254,7 +255,8 @@ export const toggleAssignmentLock = async (
       `SELECT cm.ROLE 
        FROM CHAT_MEMBER cm
        JOIN ASSIGNMENT a ON cm.CHAT_ID = a.CHAT_ID
-       WHERE a.ASSIGNMENT_ID = :assignmentId AND cm.USER_ID = :userId`,
+       WHERE a.ASSIGNMENT_ID = :assignmentId AND cm.USER_ID = :userId
+         AND cm.LEFT_AT IS NULL AND ${audienceFilter("ASSIGNMENT", "a.ASSIGNMENT_ID")}`,
       [assignmentId, userId],
     );
 

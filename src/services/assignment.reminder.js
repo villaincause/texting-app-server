@@ -1,3 +1,4 @@
+import { audienceFilter } from "../utils/groupRoles.js";
 import { getConnection } from "../config/database.js";
 import { createAndSendNotification } from "./notification.service.js";
 
@@ -54,6 +55,7 @@ export const startAssignmentReminderScheduler = (io, userSockets) => {
           const pendingMembers = await execute(
             `SELECT cm.USER_ID FROM CHAT_MEMBER cm
            WHERE cm.CHAT_ID = :chatId AND cm.LEFT_AT IS NULL
+             AND ${audienceFilter("ASSIGNMENT", ":assignmentId", "cm.USER_ID")}
              AND NOT EXISTS (
                SELECT 1 FROM ASSIGNMENT_SUBMISSION s
                WHERE s.ASSIGNMENT_ID = :assignmentId AND s.USER_ID = cm.USER_ID

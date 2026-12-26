@@ -1,3 +1,11 @@
+import {
+  audienceFilter,
+  loadAudience,
+  postRoom,
+  resolveAudience,
+  respondRoleError,
+  saveAudience,
+} from "../utils/groupRoles.js";
 import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
@@ -48,7 +56,14 @@ function normalizeDbFileType(rawType, fileName = "") {
 // Helper to insert a big announcement message into the group chat
 export async function insertGroupAnnouncementMessage(
   connection,
-  { chatId, senderId, messageText, attachments = [], type = "ANNOUNCEMENT" },
+  {
+    chatId,
+    senderId,
+    messageText,
+    attachments = [],
+    type = "ANNOUNCEMENT",
+    recipients = null,
+  },
 ) {
   const senderRes = await connection.execute(
     `SELECT USERNAME, FULL_NAME, PROFILE_PICTURE FROM USERS WHERE USER_ID = :senderId`,
@@ -156,6 +171,8 @@ export async function insertGroupAnnouncementMessage(
     { autoCommit: false },
   );
 
+  await saveAudience(connection, chatId, "MESSAGE", newMessageId, recipients);
+
   return {
     MESSAGE_ID: newMessageId,
     CHAT_ID: Number(chatId),
@@ -177,6 +194,7 @@ export async function insertGroupAnnouncementMessage(
 // ---------------------------------------------------------
 
 export async function handleGetNotices(req, res, chatId) {
+  const userId = req.user?.userId || req.userId;
   let connection;
   try {
     connection = await getConnection();
@@ -187,11 +205,14 @@ export async function handleGetNotices(req, res, chatId) {
       JOIN USERS u ON n.CREATED_BY = u.USER_ID
       LEFT JOIN NOTICE_ATTACHMENT na ON n.NOTICE_ID = na.NOTICE_ID
       WHERE n.CHAT_ID = :chatId
+        AND ${audienceFilter("NOTICE", "n.NOTICE_ID")}
+        AND EXISTS (SELECT 1 FROM CHAT_MEMBER cm WHERE cm.CHAT_ID = n.CHAT_ID
+          AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL)
       ORDER BY n.CREATED_AT DESC
     `;
     const result = await connection.execute(
       sql,
-      { chatId },
+      { chatId, userId },
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
@@ -239,7 +260,7 @@ export async function handleGetNotices(req, res, chatId) {
 
 export async function handleCreateNotice(req, res, chatId) {
   const userId = req.user?.userId || req.userId;
-  const { title, content, attachments } = req.body || {};
+  const { title, content, attachments, roleId } = req.body || {};
 
   if (!title || !content) {
     res.writeHead(400, { "Content-Type": "application/json" });
@@ -257,6 +278,12 @@ export async function handleCreateNotice(req, res, chatId) {
       );
     }
 
+    const recipients = await resolveAudience(
+      connection,
+      chatId,
+      userId,
+      roleId,
+    );
     const insertNoticeSql = `
       INSERT INTO NOTICE (CHAT_ID, CREATED_BY, TITLE, CONTENT)
       VALUES (:chatId, :userId, :title, :content)
@@ -275,6 +302,7 @@ export async function handleCreateNotice(req, res, chatId) {
     );
 
     const noticeId = noticeResult.outBinds.noticeId[0];
+    await saveAudience(connection, chatId, "NOTICE", noticeId, recipients);
 
     if (attachments && Array.isArray(attachments) && attachments.length > 0) {
       const insertAttSql = `
@@ -309,12 +337,14 @@ export async function handleCreateNotice(req, res, chatId) {
       chatId,
       senderId: userId,
       messageText: formattedText,
+      recipients,
       attachments: attachments || [],
     });
 
     const notifications = await saveGroupNotifications(connection, {
       chatId,
       type: "NOTICE",
+      recipients,
       noticeId,
       body: title.trim() + " — " + content.trim().slice(0, 120),
     });
@@ -324,9 +354,9 @@ export async function handleCreateNotice(req, res, chatId) {
     // Broadcast live message & pinned banner refresh
     try {
       const io = getIO();
-      io.to(`chat_${chatId}`).emit("receive_message", messagePayload);
+      postRoom(io, chatId, recipients).emit("receive_message", messagePayload);
       await notifyChatListChanged(connection, chatId);
-      io.to(`chat_${chatId}`).emit("group_pinned_update", {
+      postRoom(io, chatId, recipients).emit("group_pinned_update", {
         chatId: Number(chatId),
         type: "NOTICE",
         id: noticeId,
@@ -347,6 +377,7 @@ export async function handleCreateNotice(req, res, chatId) {
       }),
     );
   } catch (err) {
+    if (respondRoleError(res, err)) return;
     console.error("Create Notice Error:", err);
     if (connection) {
       try {
@@ -383,6 +414,9 @@ export async function handleGetAssignments(req, res, chatId) {
       LEFT JOIN ASSIGNMENT_SUBMISSION s ON a.ASSIGNMENT_ID = s.ASSIGNMENT_ID AND s.USER_ID = :userId
       LEFT JOIN ASSIGNMENT_ATTACHMENT aa ON a.ASSIGNMENT_ID = aa.ASSIGNMENT_ID
       WHERE a.CHAT_ID = :chatId
+        AND ${audienceFilter("ASSIGNMENT", "a.ASSIGNMENT_ID")}
+        AND EXISTS (SELECT 1 FROM CHAT_MEMBER cm WHERE cm.CHAT_ID = a.CHAT_ID
+          AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL)
       ORDER BY a.CREATED_AT DESC, aa.ATTACHMENT_ID ASC
     `;
     const result = await connection.execute(
@@ -452,7 +486,7 @@ export async function handleCreateAssignment(
   { legacyDueDate = false } = {},
 ) {
   const userId = req.user?.userId || req.userId;
-  const { title, description, dueDate, attachments } = req.body || {};
+  const { title, description, dueDate, attachments, roleId } = req.body || {};
 
   if (!title) {
     res.writeHead(400, { "Content-Type": "application/json" });
@@ -472,6 +506,12 @@ export async function handleCreateAssignment(
       );
     }
 
+    const recipients = await resolveAudience(
+      connection,
+      chatId,
+      userId,
+      roleId,
+    );
     const parsedDueDate = dueDate
       ? new Date(dueDate)
       : legacyDueDate
@@ -501,6 +541,13 @@ export async function handleCreateAssignment(
     );
 
     const assignmentId = result.outBinds.assignmentId[0];
+    await saveAudience(
+      connection,
+      chatId,
+      "ASSIGNMENT",
+      assignmentId,
+      recipients,
+    );
 
     if (attachments && Array.isArray(attachments) && attachments.length > 0) {
       const insertAttSql = `
@@ -547,12 +594,14 @@ export async function handleCreateAssignment(
       chatId,
       senderId: userId,
       messageText: formattedText,
+      recipients,
       attachments: attachments || [],
     });
 
     const notifications = await saveGroupNotifications(connection, {
       chatId,
       type: "ASSIGNMENT",
+      recipients,
       assignmentId,
       body: formattedDue
         ? `${title.trim()} (Due: ${formattedDue})`
@@ -564,9 +613,9 @@ export async function handleCreateAssignment(
     // Broadcast live message & pinned banner refresh
     try {
       const io = getIO();
-      io.to(`chat_${chatId}`).emit("receive_message", messagePayload);
+      postRoom(io, chatId, recipients).emit("receive_message", messagePayload);
       await notifyChatListChanged(connection, chatId);
-      io.to(`chat_${chatId}`).emit("group_pinned_update", {
+      postRoom(io, chatId, recipients).emit("group_pinned_update", {
         chatId: Number(chatId),
         type: "ASSIGNMENT",
         id: assignmentId,
@@ -587,6 +636,7 @@ export async function handleCreateAssignment(
       }),
     );
   } catch (err) {
+    if (respondRoleError(res, err)) return;
     console.error("Create Assignment Error:", err);
     if (connection) {
       try {
@@ -633,7 +683,7 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
       FROM ASSIGNMENT a
       JOIN CHAT_MEMBER cm ON cm.CHAT_ID = a.CHAT_ID
         AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
-      WHERE a.ASSIGNMENT_ID = :assignmentId`;
+      WHERE a.ASSIGNMENT_ID = :assignmentId AND ${audienceFilter("ASSIGNMENT", "a.ASSIGNMENT_ID")}`;
     const lockRes = await connection.execute(
       checkLockSql,
       { assignmentId, userId },
@@ -679,17 +729,25 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
 
     // keep submissions private while acknowledging them in the group timeline
     const assignment = lockRes.rows[0];
+    const recipients = await loadAudience(
+      connection,
+      "ASSIGNMENT",
+      Number(assignmentId),
+      assignment.CHAT_ID,
+    );
     const chatMessage = await insertGroupAnnouncementMessage(connection, {
       chatId: assignment.CHAT_ID,
       senderId: userId,
       messageText: `Submitted assignment: ${assignment.TITLE}`,
       type: "TEXT",
+      recipients,
     });
     await connection.commit();
     try {
-      getIO()
-        .to(`chat_${assignment.CHAT_ID}`)
-        .emit("receive_message", chatMessage);
+      postRoom(getIO(), assignment.CHAT_ID, recipients).emit(
+        "receive_message",
+        chatMessage,
+      );
       await notifyChatListChanged(connection, assignment.CHAT_ID);
     } catch (error) {
       console.warn("Assignment submission broadcast failed:", error.message);
@@ -731,6 +789,7 @@ export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
       FROM ASSIGNMENT a
       JOIN CHAT_MEMBER cm ON a.CHAT_ID = cm.CHAT_ID
       WHERE a.ASSIGNMENT_ID = :assignmentId AND cm.USER_ID = :userId
+        AND cm.LEFT_AT IS NULL AND ${audienceFilter("ASSIGNMENT", "a.ASSIGNMENT_ID")}
     `;
     const authRes = await connection.execute(
       authSql,

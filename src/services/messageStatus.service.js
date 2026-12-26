@@ -1,3 +1,4 @@
+import { audienceFilter } from "../utils/groupRoles.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 
@@ -20,8 +21,8 @@ export async function markMessageDelivered(messageId, userId) {
       FROM MESSAGE m
       JOIN CHAT_MEMBER cm
         ON cm.CHAT_ID = m.CHAT_ID
-       AND cm.USER_ID = :userId
-      WHERE m.MESSAGE_ID = :messageId
+       AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
+      WHERE m.MESSAGE_ID = :messageId AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")}
     `;
 
     const messageResult = await connection.execute(
@@ -162,8 +163,8 @@ export async function markMessageSeen(messageId, userId) {
       FROM MESSAGE m
       JOIN CHAT_MEMBER cm
         ON cm.CHAT_ID = m.CHAT_ID
-       AND cm.USER_ID = :userId
-      WHERE m.MESSAGE_ID = :messageId
+       AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
+      WHERE m.MESSAGE_ID = :messageId AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")}
     `;
 
     const messageResult = await connection.execute(
@@ -281,6 +282,8 @@ export async function markChatSeen(connection, { chatId, userId, throughId }) {
   const eligibleMessages = `SELECT m.MESSAGE_ID, :userId AS USER_ID
        FROM MESSAGE m
        JOIN MESSAGE boundary ON boundary.MESSAGE_ID = :throughId
+         AND ${audienceFilter("MESSAGE", "boundary.MESSAGE_ID")}
+         AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")}
          AND boundary.CHAT_ID = m.CHAT_ID
        JOIN CHAT_MEMBER cm ON cm.CHAT_ID = m.CHAT_ID
          AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
