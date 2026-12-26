@@ -2,10 +2,77 @@ import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { createAndSendNotification } from "../services/notification.service.js";
-import { getIO, getUserSockets, notifyChatListChanged } from "../socket/socket.js";
+import { getIO, getUserSockets } from "../socket/socket.js";
 import { destroyCloudinaryAssets } from "../utils/cloudinary.delete.js";
 import { decryptText, encryptText } from "../utils/encryption.js";
-import { decodeChatMessageText, isWallpaperNotice, WALLPAPER_CHANGE_TYPE } from "../utils/wallpaperActivity.js";
+import { decodeChatMessage, encodeMentionedMessage, isWallpaperNotice, WALLPAPER_CHANGE_TYPE } from "../utils/wallpaperActivity.js";
+import { findGroupMentions } from "../utils/groupMentions.js";
+
+async function loadMentionMembers(connection, chatId, senderId) {
+  const { rows } = await connection.execute(
+    `SELECT cm.USER_ID, u.USERNAME, u.FULL_NAME, cm.ROLE
+     FROM CHAT_MEMBER cm
+     JOIN CHAT c ON c.CHAT_ID = cm.CHAT_ID
+     JOIN USERS u ON u.USER_ID = cm.USER_ID
+     WHERE cm.CHAT_ID = :chatId AND cm.LEFT_AT IS NULL AND c.CHAT_TYPE = 'GROUP'
+       AND EXISTS (
+         SELECT 1 FROM CHAT_MEMBER sender
+         WHERE sender.CHAT_ID = cm.CHAT_ID AND sender.USER_ID = :senderId
+           AND sender.LEFT_AT IS NULL
+       )`,
+    { chatId: Number(chatId), senderId: Number(senderId) },
+    { outFormat: oracledb.OUT_FORMAT_OBJECT },
+  );
+  return rows;
+}
+
+function decodeMessageContent(message) {
+  const { text, ranges } = decodeChatMessage(
+    message.DELETED_FOR_ALL === "Y" ? null : message.MESSAGE_TEXT,
+  );
+  message.MESSAGE_TEXT = text;
+  message.MENTION_RANGES = ranges;
+}
+
+function mentionNotification(senderLabel, text) {
+  return {
+    title: `${[...senderLabel].slice(0, 20).join("")} mentioned you`,
+    body: [...text.trim()].slice(0, 240).join(""),
+  };
+}
+
+// replay a committed message without broadcasting or notifying again
+async function findSentMessage(connection, { chatId, senderId, clientMessageId }) {
+  const { rows } = await connection.execute(
+    `SELECT m.MESSAGE_ID, m.CHAT_ID, m.SENDER_ID, m.MESSAGE_TEXT,
+            m.MESSAGE_TYPE, m.REPLY_TO, m.IS_FORWARDED, m.IS_EDITED,
+            m.DELETED_FOR_ALL, m.SENT_AT, m.CLIENT_MESSAGE_ID,
+            u.FULL_NAME AS SENDER_FULL_NAME, u.USERNAME AS SENDER_USERNAME,
+            u.PROFILE_PICTURE AS SENDER_PROFILE_PICTURE
+     FROM MESSAGE m JOIN USERS u ON u.USER_ID = m.SENDER_ID
+     WHERE m.CHAT_ID = :chatId AND m.SENDER_ID = :senderId
+       AND m.CLIENT_MESSAGE_ID = :clientMessageId`,
+    { chatId, senderId, clientMessageId },
+  );
+  const message = rows[0];
+  if (!message) return null;
+
+  decodeMessageContent(message);
+  message.ATTACHMENTS = [];
+  if (message.DELETED_FOR_ALL !== "Y") {
+    const attachments = await connection.execute(
+      `SELECT ATTACHMENT_ID, MESSAGE_ID, FILE_NAME, FILE_PATH AS URL, FILE_TYPE, FILE_SIZE,
+              MEDIA_WIDTH AS WIDTH, MEDIA_HEIGHT AS HEIGHT, DURATION_SECONDS
+       FROM ATTACHMENT WHERE MESSAGE_ID = :messageId ORDER BY ATTACHMENT_ID`,
+      { messageId: message.MESSAGE_ID },
+    );
+    message.ATTACHMENTS = attachments.rows.map((attachment) => ({
+      ...attachment,
+      URL: decryptText(attachment.URL),
+    }));
+  }
+  return message;
+}
 
 // Send a new message (supports replyTo, isForwarded & AES-256-GCM at rest)
 export async function handleSendMessage(req, res) {
@@ -17,6 +84,7 @@ export async function handleSendMessage(req, res) {
     replyTo = null,
     isForwarded = false,
     attachments = [],
+    clientMessageId = null,
   } = req.body || {};
 
   if (!chatId) {
@@ -25,6 +93,19 @@ export async function handleSendMessage(req, res) {
       return res.end(JSON.stringify({ error: "chatId is required" }));
     }
     return;
+  }
+
+  if (clientMessageId !== null &&
+      (typeof clientMessageId !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(clientMessageId))) {
+    res.writeHead(400);
+    return res.end(JSON.stringify({ error: "Invalid clientMessageId" }));
+  }
+
+  if ((messageText != null && typeof messageText !== "string") ||
+      (attachments != null && (!Array.isArray(attachments) ||
+        attachments.some((attachment) => !attachment || typeof attachment !== "object")))) {
+    res.writeHead(400);
+    return res.end(JSON.stringify({ error: "Invalid message content or attachments" }));
   }
 
   if (String(messageType).trim().toUpperCase() === WALLPAPER_CHANGE_TYPE) {
@@ -109,9 +190,21 @@ export async function handleSendMessage(req, res) {
     );
     const senderInfo = senderResult.rows[0] || {};
 
+    const mentionMembers = forwardedFlag === "N" && messageText?.includes("@")
+      ? await loadMentionMembers(connection, chatId, senderId)
+      : [];
+    const mentions = findGroupMentions(messageText || "", mentionMembers, senderId);
+    if (mentions.ranges.length) {
+      encryptedMessageText = encodeMentionedMessage(messageText, mentions.ranges);
+      if (Buffer.byteLength(encryptedMessageText, "utf8") > 4000) {
+        res.writeHead(400);
+        return res.end(JSON.stringify({ error: "Message with mentions exceeds maximum storage length" }));
+      }
+    }
+
     const insertMessageSql = `
-      INSERT INTO MESSAGE (CHAT_ID, SENDER_ID, MESSAGE_TEXT, MESSAGE_TYPE, REPLY_TO, IS_FORWARDED)
-      VALUES (:chatId, :senderId, :messageText, :messageType, :replyTo, :isForwarded)
+      INSERT INTO MESSAGE (CHAT_ID, SENDER_ID, MESSAGE_TEXT, MESSAGE_TYPE, REPLY_TO, IS_FORWARDED${clientMessageId ? ", CLIENT_MESSAGE_ID" : ""})
+      VALUES (:chatId, :senderId, :messageText, :messageType, :replyTo, :isForwarded${clientMessageId ? ", :clientMessageId" : ""})
       RETURNING MESSAGE_ID INTO :messageId
     `;
 
@@ -122,20 +215,29 @@ export async function handleSendMessage(req, res) {
       messageType,
       replyTo,
       isForwarded: forwardedFlag,
+      ...(clientMessageId ? { clientMessageId } : {}),
       messageId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
     };
 
-    const messageResult = await connection.execute(
-      insertMessageSql,
-      messageBindVars,
-    );
+    let messageResult;
+    try {
+      messageResult = await connection.execute(insertMessageSql, messageBindVars, { autoCommit: false });
+    } catch (error) {
+      if (!clientMessageId || error.errorNum !== 1) throw error;
+      const data = await findSentMessage(connection, { chatId, senderId, clientMessageId });
+      if (!data) throw error;
+      res.writeHead(200);
+      return res.end(JSON.stringify({ message: "Message already sent", data }));
+    }
     const newMessageId = messageResult.outBinds.messageId[0];
 
     const insertedAttachments = [];
     if (attachments && attachments.length > 0) {
+      const metadataColumns = clientMessageId ? ", MEDIA_WIDTH, MEDIA_HEIGHT, DURATION_SECONDS" : "";
+      const metadataValues = clientMessageId ? ", :width, :height, :duration" : "";
       const insertAttachmentSql = `
-        INSERT INTO ATTACHMENT (MESSAGE_ID, FILE_NAME, FILE_PATH, FILE_TYPE, FILE_SIZE)
-        VALUES (:messageId, :fileName, :filePath, :fileType, :fileSize)
+        INSERT INTO ATTACHMENT (MESSAGE_ID, FILE_NAME, FILE_PATH, FILE_TYPE, FILE_SIZE${metadataColumns})
+        VALUES (:messageId, :fileName, :filePath, :fileType, :fileSize${metadataValues})
         RETURNING ATTACHMENT_ID INTO :attId
       `;
 
@@ -149,17 +251,23 @@ export async function handleSendMessage(req, res) {
         const fileType = att.fileType || att.FILE_TYPE || null;
         const fileSize = att.fileSize || att.FILE_SIZE || null;
 
+        const width = Number.isInteger(att.width) && att.width > 0 && att.width < 1_000_000 ? att.width : null;
+        const height = Number.isInteger(att.height) && att.height > 0 && att.height < 1_000_000 ? att.height : null;
+        const duration = Number.isFinite(att.durationSeconds) && att.durationSeconds > 0 &&
+          att.durationSeconds < 100_000 ? att.durationSeconds : null;
         const attBindVars = {
           messageId: newMessageId,
           fileName,
           filePath: encryptedFilePath,
           fileType,
           fileSize,
+          ...(clientMessageId ? { width, height, duration } : {}),
           attId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
         };
         const attRes = await connection.execute(
           insertAttachmentSql,
           attBindVars,
+          { autoCommit: false },
         );
         insertedAttachments.push({
           ATTACHMENT_ID: attRes.outBinds.attId[0],
@@ -168,6 +276,7 @@ export async function handleSendMessage(req, res) {
           URL: plainFilePath,
           FILE_TYPE: fileType,
           FILE_SIZE: fileSize,
+          ...(clientMessageId ? { WIDTH: width, HEIGHT: height, DURATION_SECONDS: duration } : {}),
         });
       }
     }
@@ -175,12 +284,14 @@ export async function handleSendMessage(req, res) {
     await connection.execute(
       `UPDATE CHAT SET LAST_MESSAGE_ID = :newMessageId WHERE CHAT_ID = :chatId`,
       { newMessageId, chatId },
+      { autoCommit: false },
     );
 
     await connection.execute(
       `INSERT INTO MESSAGE_STATUS (MESSAGE_ID, USER_ID, STATUS)
        VALUES (:newMessageId, :senderId, 'SENT')`,
       { newMessageId, senderId },
+      { autoCommit: false },
     );
 
     await connection.commit();
@@ -189,12 +300,14 @@ export async function handleSendMessage(req, res) {
 
     const messagePayload = {
       MESSAGE_ID: newMessageId,
+      ...(clientMessageId ? { CLIENT_MESSAGE_ID: clientMessageId } : {}),
       CHAT_ID: Number(chatId),
       SENDER_ID: senderId,
       SENDER_USERNAME: senderInfo.USERNAME,
       SENDER_FULL_NAME: senderInfo.FULL_NAME,
       SENDER_PROFILE_PICTURE: senderInfo.PROFILE_PICTURE,
       MESSAGE_TEXT: messageText,
+      MENTION_RANGES: mentions.ranges,
       MESSAGE_TYPE: messageType,
       REPLY_TO: replyTo,
       IS_FORWARDED: forwardedFlag,
@@ -209,9 +322,19 @@ export async function handleSendMessage(req, res) {
     try {
       io = getIO();
       io.to(`chat_${chatId}`).emit("receive_message", messagePayload);
-      await notifyChatListChanged(connection, chatId);
     } catch (socketErr) {
       console.warn("Socket broadcast warning:", socketErr.message);
+    }
+
+    // acknowledge the committed write before loading notification recipients
+    if (!res.headersSent) {
+      res.writeHead(201);
+      res.end(
+        JSON.stringify({
+          message: "Message sent successfully",
+          data: messagePayload,
+        }),
+      );
     }
 
     try {
@@ -220,12 +343,23 @@ export async function handleSendMessage(req, res) {
          FROM CHAT_MEMBER cm
          JOIN CHAT c ON cm.CHAT_ID = c.CHAT_ID
          WHERE cm.CHAT_ID = :chatId
-           AND cm.USER_ID <> :senderId
            AND cm.LEFT_AT IS NULL`,
-        { chatId: Number(chatId), senderId: Number(senderId) },
+        { chatId: Number(chatId) },
         { outFormat: oracledb.OUT_FORMAT_OBJECT },
       );
 
+      const members = recipientsRes.rows || [];
+      if (io && members.length) {
+        const preview = {
+          chatId: Number(chatId),
+          messageId: newMessageId,
+          sentAt,
+          senderId: Number(senderId),
+          messageType,
+          text: messageText?.slice(0, 41) ?? null,
+        };
+        io.to(members.map(({ USER_ID }) => `user_${USER_ID}`)).emit("chat_list_changed", preview);
+      }
       const senderLabel =
         senderInfo.FULL_NAME || senderInfo.USERNAME || "New Message";
       const previewBody =
@@ -238,7 +372,8 @@ export async function handleSendMessage(req, res) {
 
       const userSockets = getUserSockets();
 
-      for (const row of recipientsRes.rows || []) {
+      for (const row of members) {
+        if (Number(row.USER_ID) === Number(senderId)) continue;
         const notifTitle =
           row.CHAT_TYPE === "GROUP" && row.TITLE
             ? `${senderLabel} • ${row.TITLE}`
@@ -247,8 +382,9 @@ export async function handleSendMessage(req, res) {
         createAndSendNotification(io, userSockets, {
           userId: row.USER_ID,
           type: "MESSAGE",
-          title: notifTitle,
-          body: previewBody,
+          ...(mentions.recipientIds.has(Number(row.USER_ID))
+            ? mentionNotification(senderLabel, messageText)
+            : { title: notifTitle, body: previewBody }),
           chatId: Number(chatId),
           senderProfilePicture: senderInfo.PROFILE_PICTURE,
         }).catch((nErr) =>
@@ -259,15 +395,6 @@ export async function handleSendMessage(req, res) {
       console.warn("Notification dispatch warning:", notifErr.message);
     }
 
-    if (!res.headersSent) {
-      res.writeHead(201);
-      return res.end(
-        JSON.stringify({
-          message: "Message sent successfully",
-          data: messagePayload,
-        }),
-      );
-    }
   } catch (err) {
     console.error("Send Message Error:", err);
     if (connection) {
@@ -351,6 +478,7 @@ export async function handleGetMessages(req, res, chatId) {
       fetchLimit,
     };
 
+    const syncForward = afterId && parsedUrl.searchParams.get("sync") === "1";
     if (afterId) {
       filterClause += ` AND m.MESSAGE_ID > :afterId`;
       paginationClause = `FETCH FIRST :fetchLimit ROWS ONLY`;
@@ -367,6 +495,7 @@ export async function handleGetMessages(req, res, chatId) {
       SELECT * FROM (
         SELECT 
           m.MESSAGE_ID,
+          ${parsedUrl.searchParams.get("clientIds") === "1" ? "m.CLIENT_MESSAGE_ID," : ""}
           m.CHAT_ID,
           m.SENDER_ID,
           u.USERNAME AS SENDER_USERNAME,
@@ -391,10 +520,10 @@ export async function handleGetMessages(req, res, chatId) {
           ON sm.MESSAGE_ID = m.MESSAGE_ID
           AND sm.USER_ID = :userId
         WHERE ${filterClause}
-        ORDER BY m.SENT_AT DESC, m.MESSAGE_ID DESC
+        ORDER BY ${syncForward ? "m.MESSAGE_ID ASC" : "m.SENT_AT DESC, m.MESSAGE_ID DESC"}
         ${paginationClause}
       )
-      ORDER BY SENT_AT ASC, MESSAGE_ID ASC
+      ORDER BY ${syncForward ? "MESSAGE_ID ASC" : "SENT_AT ASC, MESSAGE_ID ASC"}
     `;
 
     const messageResult = await connection.execute(messageSql, binds, {
@@ -402,10 +531,10 @@ export async function handleGetMessages(req, res, chatId) {
     });
 
     let messages = messageResult.rows || [];
-    const hasMore = !afterId && messages.length > limit;
+    const hasMore = (!afterId || Boolean(syncForward)) && messages.length > limit;
 
     if (messages.length > limit) {
-      messages = messages.slice(messages.length - limit);
+      messages = syncForward ? messages.slice(0, limit) : messages.slice(-limit);
     }
 
     if (messages.length > 0) {
@@ -419,8 +548,12 @@ export async function handleGetMessages(req, res, chatId) {
           FILE_PATH AS URL,
           FILE_TYPE,
           FILE_SIZE
+          ${parsedUrl.searchParams.get("clientIds") === "1"
+            ? ", MEDIA_WIDTH AS WIDTH, MEDIA_HEIGHT AS HEIGHT, DURATION_SECONDS"
+            : ""}
         FROM ATTACHMENT
         WHERE MESSAGE_ID IN (${messageIds.map((_, i) => `:id${i}`).join(",")})
+        ORDER BY ATTACHMENT_ID
       `;
 
       const attachmentBinds = {};
@@ -446,12 +579,11 @@ export async function handleGetMessages(req, res, chatId) {
       });
 
       messages.forEach((m) => {
+        if (isWallpaperNotice(m.MESSAGE_TEXT)) m.MESSAGE_TYPE = WALLPAPER_CHANGE_TYPE;
+        decodeMessageContent(m);
         if (m.DELETED_FOR_ALL === "Y") {
-          m.MESSAGE_TEXT = null;
           m.ATTACHMENTS = [];
         } else {
-          if (isWallpaperNotice(m.MESSAGE_TEXT)) m.MESSAGE_TYPE = WALLPAPER_CHANGE_TYPE;
-          m.MESSAGE_TEXT = decodeChatMessageText(m.MESSAGE_TEXT);
           m.ATTACHMENTS = attachmentMap[m.MESSAGE_ID] || [];
         }
       });
@@ -504,7 +636,7 @@ export async function handleEditMessage(req, res, messageId) {
     return;
   }
 
-  const encryptedText = encryptText(trimmedText);
+  let encryptedText = encryptText(trimmedText);
   if (Buffer.byteLength(encryptedText, "utf8") > 4000) {
     if (!res.headersSent) {
       res.writeHead(400);
@@ -522,9 +654,10 @@ export async function handleEditMessage(req, res, messageId) {
     connection = await getConnection();
 
     const checkRes = await connection.execute(
-      `SELECT CHAT_ID, SENDER_ID, DELETED_FOR_ALL, MESSAGE_TEXT
+      `SELECT CHAT_ID, SENDER_ID, DELETED_FOR_ALL, MESSAGE_TEXT, IS_FORWARDED
        FROM MESSAGE
-       WHERE MESSAGE_ID = :messageId`,
+       WHERE MESSAGE_ID = :messageId
+       FOR UPDATE`,
       { messageId: Number(messageId) },
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
@@ -556,6 +689,30 @@ export async function handleEditMessage(req, res, messageId) {
       return;
     }
 
+    const mentionMembers = row.IS_FORWARDED !== "Y" && trimmedText.includes("@")
+      ? await loadMentionMembers(connection, row.CHAT_ID, userId)
+      : [];
+    const mentions = findGroupMentions(trimmedText, mentionMembers, userId);
+    let previousRecipients = new Set();
+    if (mentions.ranges.length) {
+      const previous = decodeChatMessage(row.MESSAGE_TEXT);
+      // only count mentions that were actually tagged in the previous version
+      for (const [start, end, target] of previous.ranges) {
+        if (Number.isSafeInteger(target)) {
+          previousRecipients.add(target);
+          continue;
+        }
+        const tag = target === "admin" ? "@admin" : previous.text.slice(start, end);
+        const oldMention = findGroupMentions(tag, mentionMembers, userId);
+        oldMention.recipientIds.forEach((id) => previousRecipients.add(id));
+      }
+      encryptedText = encodeMentionedMessage(trimmedText, mentions.ranges);
+      if (Buffer.byteLength(encryptedText, "utf8") > 4000) {
+        res.writeHead(400);
+        return res.end(JSON.stringify({ error: "Message with mentions exceeds maximum storage length" }));
+      }
+    }
+
     await connection.execute(
       `UPDATE MESSAGE
        SET MESSAGE_TEXT = :messageText,
@@ -572,6 +729,7 @@ export async function handleEditMessage(req, res, messageId) {
       messageId: Number(messageId),
       chatId: Number(row.CHAT_ID),
       messageText: trimmedText,
+      mentionRanges: mentions.ranges,
       isEdited: "Y",
       editedAt,
     };
@@ -583,7 +741,21 @@ export async function handleEditMessage(req, res, messageId) {
 
     if (!res.headersSent) {
       res.writeHead(200);
-      return res.end(JSON.stringify({ data: payload }));
+      res.end(JSON.stringify({ data: payload }));
+    }
+
+    const newRecipients = [...mentions.recipientIds].filter((id) => !previousRecipients.has(id));
+    if (newRecipients.length) {
+      const sender = mentionMembers.find(({ USER_ID }) => Number(USER_ID) === Number(userId));
+      const senderLabel = sender?.FULL_NAME || sender?.USERNAME || "A group member";
+      const notification = mentionNotification(senderLabel, trimmedText);
+      for (const recipientId of newRecipients) {
+        createAndSendNotification(null, null, {
+          userId: recipientId,
+          ...notification,
+          chatId: Number(row.CHAT_ID),
+        }).catch((error) => console.warn("Edit mention notification error:", error.message));
+      }
     }
   } catch (err) {
     console.error("Edit Message Error:", err);

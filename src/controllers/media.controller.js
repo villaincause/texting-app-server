@@ -1,5 +1,9 @@
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { markDatabaseError } from "../utils/database-error.js";
 import cloudinary from "../config/cloudinary.js";
+import { config } from "../config/env.js";
+import { resolveByteRange, sliceByteStream } from "../utils/mediaRange.js";
 
 const MAX_IMAGE_SIZE = 5 * 1024 * 1024; // 5 MB
 
@@ -7,6 +11,9 @@ const ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
 // Stream/proxy media files with proper HTTP 206 byte-range support (iOS CoreMedia) & Cloudinary PDF ACL bypass
 export const handleGetMediaFile = async (req, res) => {
+  const controller = new AbortController();
+  const onClose = () => controller.abort();
+  res.once("close", onClose);
   try {
     const parsedUrl = new URL(
       req.url,
@@ -28,46 +35,53 @@ export const handleGetMediaFile = async (req, res) => {
       return;
     }
 
-    const decodedTargetUrl = decodeURIComponent(rawTargetUrl);
-    let signedDownloadUrl = null;
-
-    if (decodedTargetUrl.includes("res.cloudinary.com")) {
-      const match = decodedTargetUrl.match(
-        /\/upload\/(?:v\d+\/)?(.+?)\.([a-zA-Z0-9]+)$/,
-      );
-      if (match) {
-        const publicId = match[1];
-        const format = match[2];
-        let resourceType = "image";
-        if (decodedTargetUrl.includes("/video/upload/")) resourceType = "video";
-        if (decodedTargetUrl.includes("/raw/upload/")) resourceType = "raw";
-
-        signedDownloadUrl = cloudinary.utils.private_download_url(
-          publicId,
-          format,
-          {
-            resource_type: resourceType,
-            type: "upload",
-          },
-        );
-      }
+    let target;
+    try {
+      target = new URL(rawTargetUrl);
+    } catch {
+      res.writeHead(400);
+      return res.end(JSON.stringify({ message: "Invalid media URL" }));
     }
-
+    if (target.origin !== "https://res.cloudinary.com" ||
+        !target.pathname.startsWith(`/${config.CLOUDINARY_CLOUD_NAME}/`) ||
+        !/^\/[^/]+\/(?:image|video|raw)\/upload\//.test(target.pathname) ||
+        target.username || target.password) {
+      res.writeHead(400);
+      return res.end(JSON.stringify({ message: "Unsupported media URL" }));
+    }
+    const decodedTargetUrl = target.href;
     const rangeHeader = req.headers.range;
-    const upstreamHeaders = {};
+    const upstreamHeaders = { "accept-encoding": "identity" };
     if (rangeHeader) {
       upstreamHeaders.range = rangeHeader;
     }
 
     // Try direct CDN URL first (supports native HTTP 206 byte-ranges for iOS video);
     // fall back to signed Cloudinary download URL if direct access fails (e.g., 401 PDF ACL).
-    let fetchRes = await fetch(decodedTargetUrl, { headers: upstreamHeaders });
+    const upstreamOptions = {
+      headers: upstreamHeaders,
+      redirect: "error",
+      signal: controller.signal,
+    };
+    let fetchRes = await fetch(decodedTargetUrl, upstreamOptions);
 
-    if (!fetchRes.ok && signedDownloadUrl) {
-      fetchRes = await fetch(signedDownloadUrl, { headers: upstreamHeaders });
+    // only legacy upload-type PDFs use the signed Cloudinary fallback
+    const pdf = /^\/[^/]+\/(image|raw)\/upload\/(?:v\d+\/)?([A-Za-z0-9_/-]+)\.pdf$/i.exec(target.pathname);
+    if ([401, 403].includes(fetchRes.status) && pdf) {
+      const [, resourceType, publicId] = pdf;
+      await fetchRes.body?.cancel();
+      const signedUrl = cloudinary.utils.private_download_url(
+        resourceType === "raw" ? `${publicId}.pdf` : publicId,
+        "pdf",
+        { resource_type: resourceType, type: "upload" },
+      );
+      fetchRes = await fetch(signedUrl, upstreamOptions);
     }
 
     if (!fetchRes.ok) {
+      const contentRange = fetchRes.headers.get("content-range");
+      await fetchRes.body?.cancel();
+      if (fetchRes.status === 416 && contentRange) res.setHeader("Content-Range", contentRange);
       if (!res.headersSent) {
         res.writeHead(fetchRes.status);
         return res.end(
@@ -85,53 +99,46 @@ export const handleGetMediaFile = async (req, res) => {
     const fileName = customName || "attachment";
 
     res.setHeader("Content-Type", contentType);
-    res.setHeader("Accept-Ranges", "bytes");
-    res.setHeader("Content-Disposition", `inline; filename="${fileName}"`);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy", "sandbox");
+    const safeName = fileName.replace(/[^a-zA-Z0-9._ -]/g, "_");
+    res.setHeader("Content-Disposition", `inline; filename="${safeName}"`);
 
-    const arrayBuffer = await fetchRes.arrayBuffer();
-    const fullBuffer = Buffer.from(arrayBuffer);
+    const contentLength = fetchRes.headers.get("content-length");
+    const contentRange = fetchRes.headers.get("content-range");
+    const identity = !fetchRes.headers.get("content-encoding") ||
+      fetchRes.headers.get("content-encoding") === "identity";
+    const length = contentLength !== null && identity ? Number(contentLength) : null;
+    const canSlice = Number.isSafeInteger(length) && length >= 0;
+    if (canSlice || fetchRes.status === 206 || fetchRes.headers.get("accept-ranges") === "bytes") {
+      res.setHeader("Accept-Ranges", "bytes");
+    }
 
-    // If client requested a byte range (e.g., iOS AVPlayer "bytes=0-1") and upstream returned 200 OK
-    // with the full body instead of 206 Partial Content, slice the exact byte range to prevent CoreMedia -12939
-    if (rangeHeader && fetchRes.status === 200) {
-      const totalLength = fullBuffer.length;
-      const rangeMatch = rangeHeader.match(/bytes=(\d*)-(\d*)/);
-
-      if (rangeMatch) {
-        const start = rangeMatch[1] ? parseInt(rangeMatch[1], 10) : 0;
-        const end = rangeMatch[2]
-          ? Math.min(parseInt(rangeMatch[2], 10), totalLength - 1)
-          : totalLength - 1;
-
-        if (start >= totalLength || start > end) {
-          res.setHeader("Content-Range", `bytes */${totalLength}`);
-          res.writeHead(416);
-          return res.end();
-        }
-
-        const chunk = fullBuffer.subarray(start, end + 1);
-        res.setHeader("Content-Range", `bytes ${start}-${end}/${totalLength}`);
-        res.setHeader("Content-Length", chunk.length);
+    // cloudinary can ignore a range on its signed delivery endpoint
+    if (rangeHeader && fetchRes.status === 200 && canSlice) {
+      const range = resolveByteRange(rangeHeader, length);
+      if (range === false) {
+        res.setHeader("Content-Range", `bytes */${length}`);
+        await fetchRes.body?.cancel();
+        res.writeHead(416);
+        return res.end();
+      }
+      if (range && fetchRes.body) {
+        res.setHeader("Content-Range", `bytes ${range.start}-${range.end}/${length}`);
+        res.setHeader("Content-Length", range.end - range.start + 1);
         res.writeHead(206);
-        return res.end(chunk);
+        await pipeline(Readable.from(sliceByteStream(fetchRes.body, range)), res);
+        return;
       }
     }
 
-    const contentLength =
-      fetchRes.headers.get("content-length") || fullBuffer.length;
-    const contentRange = fetchRes.headers.get("content-range");
-
-    if (contentLength) {
-      res.setHeader("Content-Length", contentLength);
-    }
-    if (contentRange) {
-      res.setHeader("Content-Range", contentRange);
-    }
-
-    const status = fetchRes.status === 206 ? 206 : 200;
-    res.writeHead(status);
-    return res.end(fullBuffer);
+    if (canSlice) res.setHeader("Content-Length", length);
+    if (contentRange) res.setHeader("Content-Range", contentRange);
+    res.writeHead(fetchRes.status);
+    if (!fetchRes.body) return res.end();
+    await pipeline(Readable.fromWeb(fetchRes.body), res);
   } catch (error) {
+    if (controller.signal.aborted && res.destroyed) return;
     console.error("Media file proxy error:", error);
     if (!res.headersSent) {
       markDatabaseError(res, error);
@@ -143,6 +150,9 @@ export const handleGetMediaFile = async (req, res) => {
         }),
       );
     }
+  } finally {
+    res.off("close", onClose);
+    controller.abort();
   }
 };
 

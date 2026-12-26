@@ -1,9 +1,10 @@
-import { decryptText, encryptText } from "./encryption.js";
+import { decryptText, encryptText, isEncrypted } from "./encryption.js";
 
 export const WALLPAPER_CHANGE_TYPE = "WALLPAPER_CHANGE";
 
 // Keep the existing Oracle TEXT type and identify server-created notices at read time.
 const noticePrefix = "wallpaper-change:v1:";
+const mentionPrefix = "group-mentions:v1:";
 const presetNames = new Map([
   ["#0F172A", "Midnight"],
   ["#12101C", "Deep Violet"],
@@ -59,6 +60,28 @@ export function isWallpaperNotice(value) {
   return typeof value === "string" && value.startsWith(noticePrefix);
 }
 
+// store mention spans with the encrypted text so roster changes cannot restyle history
+export function encodeMentionedMessage(text, ranges) {
+  return mentionPrefix + encryptText(JSON.stringify({ text, ranges }));
+}
+
+export function decodeChatMessage(value) {
+  if (typeof value === "string" && value.startsWith(mentionPrefix)) {
+    const encrypted = value.slice(mentionPrefix.length);
+    if (isEncrypted(encrypted)) {
+      try {
+        return JSON.parse(decryptText(encrypted));
+      } catch {
+        return { text: "[Encrypted content unavailable]", ranges: [] };
+      }
+    }
+  }
+  return {
+    text: decryptText(isWallpaperNotice(value) ? value.slice(noticePrefix.length) : value),
+    ranges: [],
+  };
+}
+
 export function decodeChatMessageText(value) {
-  return decryptText(isWallpaperNotice(value) ? value.slice(noticePrefix.length) : value);
+  return decodeChatMessage(value).text;
 }

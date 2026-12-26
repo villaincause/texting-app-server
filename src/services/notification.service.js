@@ -2,38 +2,33 @@ import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { config } from "../config/env.js";
 import { getIO, getUserSockets } from "../socket/socket.js";
+import { createTaskLimiter } from "../utils/taskLimiter.js";
 import { buildExpoPushMessage } from "../utils/expoPushMessage.js";
 
-export const isChatMuted = async (userId, chatId) => {
+const scheduleNotification = createTaskLimiter(3, 500);
+const schedulePush = createTaskLimiter(4, 500);
+
+async function isChatMuted(conn, userId, chatId) {
   if (!chatId) return false;
-  let conn;
-  try {
-    conn = await getConnection();
-    const result = await conn.execute(
-      `SELECT MUTED_UNTIL 
-       FROM CHAT_MUTE_PREFERENCES 
-       WHERE USER_ID = :userId AND CHAT_ID = :chatId`,
-      { userId: Number(userId), chatId: Number(chatId) },
-    );
+  const result = await conn.execute(
+    `SELECT MUTED_UNTIL
+     FROM CHAT_MUTE_PREFERENCES
+     WHERE USER_ID = :userId AND CHAT_ID = :chatId`,
+    { userId: Number(userId), chatId: Number(chatId) },
+  );
 
-    if (!result.rows || result.rows.length === 0) return false;
+  if (!result.rows || result.rows.length === 0) return false;
 
-    const row = result.rows[0];
-    const mutedUntil =
-      row.MUTED_UNTIL || row.muted_until || (Array.isArray(row) ? row[0] : null);
+  const row = result.rows[0];
+  const mutedUntil =
+    row.MUTED_UNTIL || row.muted_until || (Array.isArray(row) ? row[0] : null);
 
-    if (!mutedUntil) return false;
+  if (!mutedUntil) return false;
 
-    return new Date(mutedUntil) > new Date();
-  } catch (err) {
-    console.error("Error checking mute status:", err);
-    return false;
-  } finally {
-    if (conn) await conn.close();
-  }
-};
+  return new Date(mutedUntil) > new Date();
+}
 
-async function sendExpoPushNotifications(devices, payload, conn = null) {
+async function sendExpoPushNotifications(devices, payload) {
   const validDevices = devices.filter(
     ({ token }) =>
       typeof token === "string" &&
@@ -48,8 +43,8 @@ async function sendExpoPushNotifications(devices, payload, conn = null) {
 
   // Send each token individually so tokens from different Expo projects
   // never trigger PUSH_TOO_MANY_EXPERIENCE_IDS and block valid devices
-  await Promise.allSettled(
-    validDevices.map(async (device) => {
+  const results = await Promise.allSettled(
+    validDevices.map((device) => schedulePush(async () => {
       const { token: to } = device;
       try {
         const message = buildExpoPushMessage(
@@ -64,39 +59,47 @@ async function sendExpoPushNotifications(devices, payload, conn = null) {
             "Accept-encoding": "gzip, deflate",
             "Content-Type": "application/json",
           },
+          signal: AbortSignal.timeout(10_000),
           body: JSON.stringify(message),
         });
 
+        if (!response.ok) throw new Error(`Expo push returned HTTP ${response.status}`);
         const pushResult = await response.json();
-        console.log(
-          `[Expo Push Response] (${to}):`,
-          JSON.stringify(pushResult),
-        );
 
         const ticket = Array.isArray(pushResult?.data)
           ? pushResult.data[0]
           : pushResult?.data;
 
-        if (
-          conn &&
-          ticket?.status === "error" &&
-          ticket?.details?.error === "DeviceNotRegistered"
-        ) {
-          await conn.execute(
-            `DELETE FROM USER_DEVICE WHERE FCM_TOKEN = :token`,
-            { token: to },
-            { autoCommit: true },
-          );
-          console.log(`[Push Cleanup] Removed unregistered token: ${to}`);
-        }
+        if (ticket?.details?.error === "DeviceNotRegistered") return { token: to };
+        if (ticket?.status !== "ok") throw new Error("Expo did not accept the push.");
       } catch (err) {
-        console.error(`Expo push dispatch error (${to}):`, err);
+        console.warn("Expo push dispatch error:", err.message);
       }
-    }),
+    })),
   );
+
+  const invalidTokens = [];
+  for (const result of results) {
+    if (result.status === "rejected") console.warn("Expo push queue:", result.reason.message);
+    else if (result.value) invalidTokens.push(result.value);
+  }
+  if (invalidTokens.length) {
+    await scheduleNotification(async () => {
+      const conn = await getConnection();
+      try {
+        await conn.executeMany(
+          "DELETE FROM USER_DEVICE WHERE FCM_TOKEN = :token",
+          invalidTokens,
+          { autoCommit: true },
+        );
+      } finally {
+        await conn.close();
+      }
+    });
+  }
 }
 
-export const createAndSendNotification = async (
+export const createAndSendNotification = (
   io,
   userSockets,
   {
@@ -108,7 +111,7 @@ export const createAndSendNotification = async (
     assignmentId = null,
     senderProfilePicture = null,
   },
-) => {
+) => scheduleNotification(async () => {
   let conn;
   try {
     conn = await getConnection();
@@ -149,7 +152,7 @@ export const createAndSendNotification = async (
       },
     };
 
-    const muted = chatId ? await isChatMuted(userId, chatId) : false;
+    const muted = chatId ? await isChatMuted(conn, userId, chatId) : false;
     if (muted) {
       return notificationPayload;
     }
@@ -190,20 +193,14 @@ export const createAndSendNotification = async (
       isAndroid: (row.IS_ANDROID ?? row[1]) === 1,
     }));
 
-    console.log(
-      `[Push Dispatch] userId=${userId}, tokensFound=${devices.length}`,
-    );
-
+    await conn.close();
+    conn = null;
     if (devices.length > 0) {
-      await sendExpoPushNotifications(
-        devices,
-        {
-          ...notificationPayload,
-          senderProfilePicture,
-          categoryId: chatId && !assignmentId ? "CHAT_MESSAGE" : "GENERAL",
-        },
-        conn,
-      );
+      sendExpoPushNotifications(devices, {
+        ...notificationPayload,
+        senderProfilePicture,
+        categoryId: chatId && !assignmentId ? "CHAT_MESSAGE" : "GENERAL",
+      }).catch((error) => console.warn("Push token cleanup failed:", error.message));
     }
 
     return notificationPayload;
@@ -213,4 +210,4 @@ export const createAndSendNotification = async (
   } finally {
     if (conn) await conn.close();
   }
-};
+});

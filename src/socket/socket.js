@@ -198,7 +198,10 @@ export const initializeSocket = (server) => {
     socket.on("chat_seen", async (payload) => {
       const chatId = Number(payload?.chatId);
       const throughId = Number(payload?.throughId);
-      if (![chatId, throughId].every((id) => Number.isSafeInteger(id) && id > 0)) return;
+      if (
+        ![chatId, throughId].every((id) => Number.isSafeInteger(id) && id > 0)
+      )
+        return;
 
       let connection;
       try {
@@ -222,7 +225,10 @@ export const initializeSocket = (server) => {
       } finally {
         if (connection) {
           await connection.close().catch((error) => {
-            console.error("[Socket] Failed to release chat seen connection:", error);
+            console.error(
+              "[Socket] Failed to release chat seen connection:",
+              error,
+            );
           });
         }
       }
@@ -267,15 +273,48 @@ export const initializeSocket = (server) => {
       }
     });
 
-    socket.on("join_chat", (payload) => {
-      const chatId = typeof payload === "object" ? payload?.chatId : payload;
-      if (!chatId) return;
-      socket.join(`chat_${chatId}`);
+    const pendingJoins = new Map();
+
+    // recheck active membership before subscribing to conversation data
+    socket.on("join_chat", async (payload, acknowledge) => {
+      const chatId = Number(
+        typeof payload === "object" ? payload?.chatId : payload,
+      );
+      if (!Number.isSafeInteger(chatId) || chatId <= 0) return;
+      const room = `chat_${chatId}`;
+      const join = Symbol();
+      pendingJoins.set(chatId, join);
+      let connection;
+      try {
+        connection = await getConnection();
+        const { rows } = await connection.execute(
+          "SELECT 1 FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :userId AND LEFT_AT IS NULL",
+          { chatId, userId },
+        );
+        if (pendingJoins.get(chatId) !== join || !socket.connected) return;
+        if (rows.length) await socket.join(room);
+        if (typeof acknowledge === "function")
+          acknowledge({ joined: rows.length > 0 });
+      } catch (error) {
+        console.warn("Chat subscription failed:", error.message);
+        if (typeof acknowledge === "function") acknowledge({ joined: false });
+      } finally {
+        if (pendingJoins.get(chatId) === join) pendingJoins.delete(chatId);
+        if (connection)
+          await connection
+            .close()
+            .catch((error) =>
+              console.warn("Chat subscription release failed:", error.message),
+            );
+      }
     });
 
     socket.on("leave_chat", (payload) => {
-      const chatId = typeof payload === "object" ? payload?.chatId : payload;
-      if (!chatId) return;
+      const chatId = Number(
+        typeof payload === "object" ? payload?.chatId : payload,
+      );
+      if (!Number.isSafeInteger(chatId) || chatId <= 0) return;
+      pendingJoins.delete(chatId);
       socket.leave(`chat_${chatId}`);
     });
 
@@ -327,28 +366,31 @@ export const initializeSocket = (server) => {
       }
     });
 
-    socket.on("typing_start", (payload) => {
-      const chatId = typeof payload === "object" ? payload?.chatId : payload;
-      if (!chatId) return;
-
+    const typingChats = new Set();
+    const updateTyping = (payload, isTyping) => {
+      const chatId = Number(
+        typeof payload === "object" ? payload?.chatId : payload,
+      );
+      if (
+        !socket.rooms.has(`chat_${chatId}`) ||
+        typingChats.has(chatId) === isTyping
+      )
+        return;
+      if (isTyping) typingChats.add(chatId);
+      else typingChats.delete(chatId);
       socket.to(`chat_${chatId}`).emit("user_typing", {
         chatId,
         userId,
         username: socket.user.username,
-        isTyping: true,
+        isTyping,
       });
-    });
-
-    socket.on("typing_stop", (payload) => {
-      const chatId = typeof payload === "object" ? payload?.chatId : payload;
-      if (!chatId) return;
-
-      socket.to(`chat_${chatId}`).emit("user_typing", {
-        chatId,
-        userId,
-        username: socket.user.username,
-        isTyping: false,
-      });
+    };
+    socket.on("typing_start", (payload) => updateTyping(payload, true));
+    socket.on("typing_stop", (payload) => updateTyping(payload, false));
+    socket.on("leave_chat", (payload) => {
+      typingChats.delete(
+        Number(typeof payload === "object" ? payload?.chatId : payload),
+      );
     });
 
     socket.on("disconnect", async (reason) => {
