@@ -5,7 +5,12 @@ import { createAndSendNotification } from "../services/notification.service.js";
 import { getIO, getUserSockets } from "../socket/socket.js";
 import { destroyCloudinaryAssets } from "../utils/cloudinary.delete.js";
 import { decryptText, encryptText } from "../utils/encryption.js";
-import { decodeChatMessage, encodeMentionedMessage, isWallpaperNotice, WALLPAPER_CHANGE_TYPE } from "../utils/wallpaperActivity.js";
+import {
+  decodeChatMessage,
+  encodeMentionedMessage,
+  isWallpaperNotice,
+  WALLPAPER_CHANGE_TYPE,
+} from "../utils/wallpaperActivity.js";
 import { findGroupMentions } from "../utils/groupMentions.js";
 
 async function loadMentionMembers(connection, chatId, senderId) {
@@ -42,7 +47,10 @@ function mentionNotification(senderLabel, text) {
 }
 
 // replay a committed message without broadcasting or notifying again
-async function findSentMessage(connection, { chatId, senderId, clientMessageId }) {
+async function findSentMessage(
+  connection,
+  { chatId, senderId, clientMessageId },
+) {
   const { rows } = await connection.execute(
     `SELECT m.MESSAGE_ID, m.CHAT_ID, m.SENDER_ID, m.MESSAGE_TEXT,
             m.MESSAGE_TYPE, m.REPLY_TO, m.IS_FORWARDED, m.IS_EDITED,
@@ -95,17 +103,27 @@ export async function handleSendMessage(req, res) {
     return;
   }
 
-  if (clientMessageId !== null &&
-      (typeof clientMessageId !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(clientMessageId))) {
+  if (
+    clientMessageId !== null &&
+    (typeof clientMessageId !== "string" ||
+      !/^[a-zA-Z0-9_-]{1,64}$/.test(clientMessageId))
+  ) {
     res.writeHead(400);
     return res.end(JSON.stringify({ error: "Invalid clientMessageId" }));
   }
 
-  if ((messageText != null && typeof messageText !== "string") ||
-      (attachments != null && (!Array.isArray(attachments) ||
-        attachments.some((attachment) => !attachment || typeof attachment !== "object")))) {
+  if (
+    (messageText != null && typeof messageText !== "string") ||
+    (attachments != null &&
+      (!Array.isArray(attachments) ||
+        attachments.some(
+          (attachment) => !attachment || typeof attachment !== "object",
+        )))
+  ) {
     res.writeHead(400);
-    return res.end(JSON.stringify({ error: "Invalid message content or attachments" }));
+    return res.end(
+      JSON.stringify({ error: "Invalid message content or attachments" }),
+    );
   }
 
   if (String(messageType).trim().toUpperCase() === WALLPAPER_CHANGE_TYPE) {
@@ -144,8 +162,7 @@ export async function handleSendMessage(req, res) {
     }
   }
 
-  const forwardedFlag =
-    isForwarded === true || isForwarded === "Y" ? "Y" : "N";
+  const forwardedFlag = isForwarded === true || isForwarded === "Y" ? "Y" : "N";
 
   let connection;
   try {
@@ -190,15 +207,27 @@ export async function handleSendMessage(req, res) {
     );
     const senderInfo = senderResult.rows[0] || {};
 
-    const mentionMembers = forwardedFlag === "N" && messageText?.includes("@")
-      ? await loadMentionMembers(connection, chatId, senderId)
-      : [];
-    const mentions = findGroupMentions(messageText || "", mentionMembers, senderId);
+    const mentionMembers =
+      forwardedFlag === "N" && messageText?.includes("@")
+        ? await loadMentionMembers(connection, chatId, senderId)
+        : [];
+    const mentions = findGroupMentions(
+      messageText || "",
+      mentionMembers,
+      senderId,
+    );
     if (mentions.ranges.length) {
-      encryptedMessageText = encodeMentionedMessage(messageText, mentions.ranges);
+      encryptedMessageText = encodeMentionedMessage(
+        messageText,
+        mentions.ranges,
+      );
       if (Buffer.byteLength(encryptedMessageText, "utf8") > 4000) {
         res.writeHead(400);
-        return res.end(JSON.stringify({ error: "Message with mentions exceeds maximum storage length" }));
+        return res.end(
+          JSON.stringify({
+            error: "Message with mentions exceeds maximum storage length",
+          }),
+        );
       }
     }
 
@@ -221,10 +250,18 @@ export async function handleSendMessage(req, res) {
 
     let messageResult;
     try {
-      messageResult = await connection.execute(insertMessageSql, messageBindVars, { autoCommit: false });
+      messageResult = await connection.execute(
+        insertMessageSql,
+        messageBindVars,
+        { autoCommit: false },
+      );
     } catch (error) {
       if (!clientMessageId || error.errorNum !== 1) throw error;
-      const data = await findSentMessage(connection, { chatId, senderId, clientMessageId });
+      const data = await findSentMessage(connection, {
+        chatId,
+        senderId,
+        clientMessageId,
+      });
       if (!data) throw error;
       res.writeHead(200);
       return res.end(JSON.stringify({ message: "Message already sent", data }));
@@ -233,8 +270,12 @@ export async function handleSendMessage(req, res) {
 
     const insertedAttachments = [];
     if (attachments && attachments.length > 0) {
-      const metadataColumns = clientMessageId ? ", MEDIA_WIDTH, MEDIA_HEIGHT, DURATION_SECONDS" : "";
-      const metadataValues = clientMessageId ? ", :width, :height, :duration" : "";
+      const metadataColumns = clientMessageId
+        ? ", MEDIA_WIDTH, MEDIA_HEIGHT, DURATION_SECONDS"
+        : "";
+      const metadataValues = clientMessageId
+        ? ", :width, :height, :duration"
+        : "";
       const insertAttachmentSql = `
         INSERT INTO ATTACHMENT (MESSAGE_ID, FILE_NAME, FILE_PATH, FILE_TYPE, FILE_SIZE${metadataColumns})
         VALUES (:messageId, :fileName, :filePath, :fileType, :fileSize${metadataValues})
@@ -251,10 +292,22 @@ export async function handleSendMessage(req, res) {
         const fileType = att.fileType || att.FILE_TYPE || null;
         const fileSize = att.fileSize || att.FILE_SIZE || null;
 
-        const width = Number.isInteger(att.width) && att.width > 0 && att.width < 1_000_000 ? att.width : null;
-        const height = Number.isInteger(att.height) && att.height > 0 && att.height < 1_000_000 ? att.height : null;
-        const duration = Number.isFinite(att.durationSeconds) && att.durationSeconds > 0 &&
-          att.durationSeconds < 100_000 ? att.durationSeconds : null;
+        const width =
+          Number.isInteger(att.width) && att.width > 0 && att.width < 1_000_000
+            ? att.width
+            : null;
+        const height =
+          Number.isInteger(att.height) &&
+          att.height > 0 &&
+          att.height < 1_000_000
+            ? att.height
+            : null;
+        const duration =
+          Number.isFinite(att.durationSeconds) &&
+          att.durationSeconds > 0 &&
+          att.durationSeconds < 100_000
+            ? att.durationSeconds
+            : null;
         const attBindVars = {
           messageId: newMessageId,
           fileName,
@@ -276,7 +329,9 @@ export async function handleSendMessage(req, res) {
           URL: plainFilePath,
           FILE_TYPE: fileType,
           FILE_SIZE: fileSize,
-          ...(clientMessageId ? { WIDTH: width, HEIGHT: height, DURATION_SECONDS: duration } : {}),
+          ...(clientMessageId
+            ? { WIDTH: width, HEIGHT: height, DURATION_SECONDS: duration }
+            : {}),
         });
       }
     }
@@ -358,7 +413,10 @@ export async function handleSendMessage(req, res) {
           messageType,
           text: messageText?.slice(0, 41) ?? null,
         };
-        io.to(members.map(({ USER_ID }) => `user_${USER_ID}`)).emit("chat_list_changed", preview);
+        io.to(members.map(({ USER_ID }) => `user_${USER_ID}`)).emit(
+          "chat_list_changed",
+          preview,
+        );
       }
       const senderLabel =
         senderInfo.FULL_NAME || senderInfo.USERNAME || "New Message";
@@ -394,7 +452,6 @@ export async function handleSendMessage(req, res) {
     } catch (notifErr) {
       console.warn("Notification dispatch warning:", notifErr.message);
     }
-
   } catch (err) {
     console.error("Send Message Error:", err);
     if (connection) {
@@ -531,10 +588,13 @@ export async function handleGetMessages(req, res, chatId) {
     });
 
     let messages = messageResult.rows || [];
-    const hasMore = (!afterId || Boolean(syncForward)) && messages.length > limit;
+    const hasMore =
+      (!afterId || Boolean(syncForward)) && messages.length > limit;
 
     if (messages.length > limit) {
-      messages = syncForward ? messages.slice(0, limit) : messages.slice(-limit);
+      messages = syncForward
+        ? messages.slice(0, limit)
+        : messages.slice(-limit);
     }
 
     if (messages.length > 0) {
@@ -548,9 +608,11 @@ export async function handleGetMessages(req, res, chatId) {
           FILE_PATH AS URL,
           FILE_TYPE,
           FILE_SIZE
-          ${parsedUrl.searchParams.get("clientIds") === "1"
-            ? ", MEDIA_WIDTH AS WIDTH, MEDIA_HEIGHT AS HEIGHT, DURATION_SECONDS"
-            : ""}
+          ${
+            parsedUrl.searchParams.get("clientIds") === "1"
+              ? ", MEDIA_WIDTH AS WIDTH, MEDIA_HEIGHT AS HEIGHT, DURATION_SECONDS"
+              : ""
+          }
         FROM ATTACHMENT
         WHERE MESSAGE_ID IN (${messageIds.map((_, i) => `:id${i}`).join(",")})
         ORDER BY ATTACHMENT_ID
@@ -579,7 +641,8 @@ export async function handleGetMessages(req, res, chatId) {
       });
 
       messages.forEach((m) => {
-        if (isWallpaperNotice(m.MESSAGE_TEXT)) m.MESSAGE_TYPE = WALLPAPER_CHANGE_TYPE;
+        if (isWallpaperNotice(m.MESSAGE_TEXT))
+          m.MESSAGE_TYPE = WALLPAPER_CHANGE_TYPE;
         decodeMessageContent(m);
         if (m.DELETED_FOR_ALL === "Y") {
           m.ATTACHMENTS = [];
@@ -589,8 +652,7 @@ export async function handleGetMessages(req, res, chatId) {
       });
     }
 
-    const oldestMessageId =
-      messages.length > 0 ? messages[0].MESSAGE_ID : null;
+    const oldestMessageId = messages.length > 0 ? messages[0].MESSAGE_ID : null;
 
     if (!res.headersSent) {
       res.writeHead(200);
@@ -674,7 +736,9 @@ export async function handleEditMessage(req, res, messageId) {
     if (isWallpaperNotice(row.MESSAGE_TEXT)) {
       if (!res.headersSent) {
         res.writeHead(403);
-        return res.end(JSON.stringify({ error: "Wallpaper notices cannot be edited" }));
+        return res.end(
+          JSON.stringify({ error: "Wallpaper notices cannot be edited" }),
+        );
       }
       return;
     }
@@ -689,9 +753,10 @@ export async function handleEditMessage(req, res, messageId) {
       return;
     }
 
-    const mentionMembers = row.IS_FORWARDED !== "Y" && trimmedText.includes("@")
-      ? await loadMentionMembers(connection, row.CHAT_ID, userId)
-      : [];
+    const mentionMembers =
+      row.IS_FORWARDED !== "Y" && trimmedText.includes("@")
+        ? await loadMentionMembers(connection, row.CHAT_ID, userId)
+        : [];
     const mentions = findGroupMentions(trimmedText, mentionMembers, userId);
     let previousRecipients = new Set();
     if (mentions.ranges.length) {
@@ -702,14 +767,19 @@ export async function handleEditMessage(req, res, messageId) {
           previousRecipients.add(target);
           continue;
         }
-        const tag = target === "admin" ? "@admin" : previous.text.slice(start, end);
+        const tag =
+          target === "admin" ? "@admin" : previous.text.slice(start, end);
         const oldMention = findGroupMentions(tag, mentionMembers, userId);
         oldMention.recipientIds.forEach((id) => previousRecipients.add(id));
       }
       encryptedText = encodeMentionedMessage(trimmedText, mentions.ranges);
       if (Buffer.byteLength(encryptedText, "utf8") > 4000) {
         res.writeHead(400);
-        return res.end(JSON.stringify({ error: "Message with mentions exceeds maximum storage length" }));
+        return res.end(
+          JSON.stringify({
+            error: "Message with mentions exceeds maximum storage length",
+          }),
+        );
       }
     }
 
@@ -744,17 +814,24 @@ export async function handleEditMessage(req, res, messageId) {
       res.end(JSON.stringify({ data: payload }));
     }
 
-    const newRecipients = [...mentions.recipientIds].filter((id) => !previousRecipients.has(id));
+    const newRecipients = [...mentions.recipientIds].filter(
+      (id) => !previousRecipients.has(id),
+    );
     if (newRecipients.length) {
-      const sender = mentionMembers.find(({ USER_ID }) => Number(USER_ID) === Number(userId));
-      const senderLabel = sender?.FULL_NAME || sender?.USERNAME || "A group member";
+      const sender = mentionMembers.find(
+        ({ USER_ID }) => Number(USER_ID) === Number(userId),
+      );
+      const senderLabel =
+        sender?.FULL_NAME || sender?.USERNAME || "A group member";
       const notification = mentionNotification(senderLabel, trimmedText);
       for (const recipientId of newRecipients) {
         createAndSendNotification(null, null, {
           userId: recipientId,
           ...notification,
           chatId: Number(row.CHAT_ID),
-        }).catch((error) => console.warn("Edit mention notification error:", error.message));
+        }).catch((error) =>
+          console.warn("Edit mention notification error:", error.message),
+        );
       }
     }
   } catch (err) {

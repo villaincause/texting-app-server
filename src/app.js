@@ -30,7 +30,7 @@ const requestHandler = async (req, res) => {
   res.setHeader("Access-Control-Expose-Headers", "X-Database-Error");
   res.setHeader(
     "Access-Control-Allow-Methods",
-    "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+    "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   );
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
 
@@ -76,7 +76,7 @@ const requestHandler = async (req, res) => {
         JSON.stringify({
           status: "OK",
           message: "Server & DB Pool operational",
-        })
+        }),
       );
     }
 
@@ -151,7 +151,7 @@ const requestHandler = async (req, res) => {
       markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(
-        JSON.stringify({ error: err.message || "Internal Server Error" })
+        JSON.stringify({ error: err.message || "Internal Server Error" }),
       );
     }
   }
@@ -172,7 +172,7 @@ async function startServer() {
 
   server.listen(PORT, () => {
     console.log(
-      `Server running in ${config.NODE_ENV || "development"} mode on port ${PORT}`
+      `Server running in ${config.NODE_ENV || "development"} mode on port ${PORT}`,
     );
   });
 }

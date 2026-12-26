@@ -1,5 +1,9 @@
 import { authenticateToken } from "../middleware/auth.js";
 import {
+  updateGroupMember,
+  updateGroupProfile,
+} from "../controllers/groupSettings.controller.js";
+import {
   handleCreateOrGetDirectChat,
   handleGetUserChats,
   handleGetGroupMembers,
@@ -34,6 +38,25 @@ export async function handleChatRoutes(req, res) {
 
   const user = authenticateToken(req, res);
   if (!user) return true;
+
+  const groupMatch = pathname.match(/^\/api\/chats\/(\d+)\/group\/?$/);
+  if (groupMatch && req.method === "PATCH") {
+    await updateGroupProfile(req, res, Number(groupMatch[1]));
+    return true;
+  }
+
+  const memberMatch = pathname.match(
+    /^\/api\/chats\/(\d+)\/members\/(\d+)\/?$/,
+  );
+  if (memberMatch && (req.method === "PATCH" || req.method === "DELETE")) {
+    await updateGroupMember(
+      req,
+      res,
+      Number(memberMatch[1]),
+      Number(memberMatch[2]),
+    );
+    return true;
+  }
 
   if (
     (pathname === "/api/chats" || pathname === "/api/chats/") &&

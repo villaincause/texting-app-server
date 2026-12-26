@@ -304,17 +304,18 @@ export async function markChatSeen(connection, { chatId, userId, throughId }) {
   });
   if (pending.rows.length === 0) return [];
 
-  const mergeSeen = () => connection.execute(
-    `MERGE INTO MESSAGE_STATUS target
+  const mergeSeen = () =>
+    connection.execute(
+      `MERGE INTO MESSAGE_STATUS target
      USING (${eligibleMessages}) src
      ON (target.MESSAGE_ID = src.MESSAGE_ID AND target.USER_ID = src.USER_ID)
      WHEN MATCHED THEN UPDATE SET STATUS = 'SEEN', STATUS_TIME = CURRENT_TIMESTAMP
        WHERE target.STATUS <> 'SEEN'
      WHEN NOT MATCHED THEN INSERT (MESSAGE_ID, USER_ID, STATUS, STATUS_TIME)
        VALUES (src.MESSAGE_ID, src.USER_ID, 'SEEN', CURRENT_TIMESTAMP)`,
-    binds,
-    { autoCommit: true },
-  );
+      binds,
+      { autoCommit: true },
+    );
   try {
     await mergeSeen();
   } catch (error) {

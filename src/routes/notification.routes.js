@@ -1,6 +1,8 @@
 import {
   getChatMuteStatus,
+  getUnreadCounts,
   getUserNotifications,
+  markNotificationRead,
   registerPushToken,
   setChatMute,
 } from "../controllers/notification.controller.js";
@@ -32,6 +34,17 @@ export const handleNotificationRoutes = async (req, res, userId) => {
   // GET /api/notifications -> Fetch all notifications for the user
   if (pathname === "/api/notifications" && method === "GET") {
     await getUserNotifications(req, res, userId);
+    return true;
+  }
+
+  if (pathname === "/api/notifications/unread" && method === "GET") {
+    await getUnreadCounts(req, res, userId);
+    return true;
+  }
+
+  const readMatch = pathname.match(/^\/api\/notifications\/(\d+)\/read\/?$/);
+  if (readMatch && method === "PATCH") {
+    await markNotificationRead(req, res, userId, Number(readMatch[1]));
     return true;
   }
 

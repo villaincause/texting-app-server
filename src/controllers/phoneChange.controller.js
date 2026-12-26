@@ -11,8 +11,13 @@ function sendJson(res, status, body) {
 export async function handlePhoneChange(req, res, verify) {
   const { userId } = req.user;
   const { phoneNumber, otp } = req.body || {};
-  if (typeof phoneNumber !== "string" || !/^\+8801[3-9]\d{8}$/.test(phoneNumber)) {
-    return sendJson(res, 400, { error: "Enter a valid Bangladeshi mobile number." });
+  if (
+    typeof phoneNumber !== "string" ||
+    !/^\+8801[3-9]\d{8}$/.test(phoneNumber)
+  ) {
+    return sendJson(res, 400, {
+      error: "Enter a valid Bangladeshi mobile number.",
+    });
   }
   if (verify && (typeof otp !== "string" || !/^\d{6}$/.test(otp))) {
     return sendJson(res, 400, { error: "Enter the six-digit code." });
@@ -24,7 +29,9 @@ export async function handlePhoneChange(req, res, verify) {
     if (verify) {
       const currentPhone = phoneChangeOtp.consume(userId, phoneNumber, otp);
       if (!currentPhone) {
-        return sendJson(res, 400, { error: "Invalid or expired code. Request a new code if needed." });
+        return sendJson(res, 400, {
+          error: "Invalid or expired code. Request a new code if needed.",
+        });
       }
       // keep the existing user id and require the number seen when the code was sent
       const result = await connection.execute(
@@ -34,7 +41,9 @@ export async function handlePhoneChange(req, res, verify) {
         { autoCommit: false },
       );
       if (!result.rowsAffected) {
-        return sendJson(res, 409, { error: "Your account has changed. Request a new code." });
+        return sendJson(res, 409, {
+          error: "Your account has changed. Request a new code.",
+        });
       }
       await connection.execute(
         "UPDATE CONTACTS SET MATCHED_PHONE_NUMBER = NULL WHERE CONTACT_USER_ID = :userId AND MATCHED_PHONE_NUMBER = :currentPhone",
@@ -53,7 +62,8 @@ export async function handlePhoneChange(req, res, verify) {
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
     const account = result.rows[0];
-    if (!account) return sendJson(res, 403, { error: "Your account is unavailable." });
+    if (!account)
+      return sendJson(res, 403, { error: "Your account is unavailable." });
     if (account.PHONE_NUMBER === phoneNumber) {
       return sendJson(res, 400, { error: "Enter a different phone number." });
     }
@@ -63,8 +73,12 @@ export async function handlePhoneChange(req, res, verify) {
 
     await connection.close();
     connection = null;
-    if (!(await phoneChangeOtp.send(userId, account.PHONE_NUMBER, phoneNumber))) {
-      return sendJson(res, 429, { error: "Wait a minute before requesting another code." });
+    if (
+      !(await phoneChangeOtp.send(userId, account.PHONE_NUMBER, phoneNumber))
+    ) {
+      return sendJson(res, 429, {
+        error: "Wait a minute before requesting another code.",
+      });
     }
     return sendJson(res, 200, { message: "Verification code sent." });
   } catch (error) {
@@ -74,10 +88,14 @@ export async function handlePhoneChange(req, res, verify) {
     console.error("Phone change failed:", error.code || error.name);
     markDatabaseError(res, error);
     return sendJson(res, verify ? 500 : 503, {
-      error: verify ? "Unable to change your phone number." : "Unable to send the code. Try again in a minute.",
+      error: verify
+        ? "Unable to change your phone number."
+        : "Unable to send the code. Try again in a minute.",
     });
   } finally {
     // closing an uncommitted Oracle connection rolls back any partial change
-    await connection?.close().catch((error) => console.error("Connection close error:", error));
+    await connection
+      ?.close()
+      .catch((error) => console.error("Connection close error:", error));
   }
 }

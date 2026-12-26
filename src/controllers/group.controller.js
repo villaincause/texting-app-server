@@ -1,10 +1,11 @@
 import { markDatabaseError } from "../utils/database-error.js";
-import oracledb from 'oracledb';
-import { getConnection } from '../config/database.js';
+import oracledb from "oracledb";
+import { getConnection } from "../config/database.js";
+import { handleCreateAssignment } from "./info.controller.js";
 
 // Helper for standard JSON responses
 const sendResponse = (res, statusCode, data) => {
-  res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+  res.writeHead(statusCode, { "Content-Type": "application/json" });
   res.end(JSON.stringify(data));
 };
 
@@ -19,7 +20,9 @@ export const createGroup = async (req, res, body, userId) => {
   const { title, description, groupType, memberIds } = body; // groupType: 'WORK' or 'STUDY'
 
   if (!title || !groupType) {
-    return sendResponse(res, 400, { error: 'Group title and groupType are required' });
+    return sendResponse(res, 400, {
+      error: "Group title and groupType are required",
+    });
   }
 
   let conn;
@@ -33,9 +36,9 @@ export const createGroup = async (req, res, body, userId) => {
        RETURNING CHAT_ID INTO :chatId`,
       {
         title,
-        chatId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+        chatId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
       },
-      { autoCommit: false }
+      { autoCommit: false },
     );
 
     const chatId = chatResult.outBinds.chatId[0];
@@ -45,7 +48,7 @@ export const createGroup = async (req, res, body, userId) => {
       `INSERT INTO GROUP_METADATA (CHAT_ID, GROUP_TYPE, DESCRIPTION, CREATED_BY) 
        VALUES (:chatId, :groupType, :description, :userId)`,
       { chatId, groupType, description: description || null, userId },
-      { autoCommit: false }
+      { autoCommit: false },
     );
 
     // Add creator as OWNER in CHAT_MEMBER
@@ -53,7 +56,7 @@ export const createGroup = async (req, res, body, userId) => {
       `INSERT INTO CHAT_MEMBER (CHAT_ID, USER_ID, ROLE) 
        VALUES (:chatId, :userId, 'OWNER')`,
       { chatId, userId },
-      { autoCommit: false }
+      { autoCommit: false },
     );
 
     // Add selected initial members (only from creator's registered CONTACTS, excluding creator)
@@ -62,7 +65,7 @@ export const createGroup = async (req, res, body, userId) => {
         ...new Set(
           memberIds
             .map((id) => Number(id))
-            .filter((id) => Number.isFinite(id) && id !== Number(userId))
+            .filter((id) => Number.isFinite(id) && id !== Number(userId)),
         ),
       ];
 
@@ -78,13 +81,16 @@ export const createGroup = async (req, res, body, userId) => {
              SELECT 1 FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :memberId
            )`,
           { chatId, memberId, userId },
-          { autoCommit: false }
+          { autoCommit: false },
         );
       }
     }
 
     await conn.commit();
-    return sendResponse(res, 201, { message: 'Group created successfully', chatId });
+    return sendResponse(res, 201, {
+      message: "Group created successfully",
+      chatId,
+    });
   } catch (err) {
     if (conn) await conn.rollback();
     markDatabaseError(res, err);
@@ -96,10 +102,10 @@ export const createGroup = async (req, res, body, userId) => {
 
 // 2. Add Member to Group (Restricted to requester's registered contacts)
 export const addGroupMember = async (req, res, body, userId, chatId) => {
-  const { targetUserId, role = 'MEMBER' } = body;
+  const { targetUserId } = body;
 
   if (!targetUserId) {
-    return sendResponse(res, 400, { error: 'targetUserId is required' });
+    return sendResponse(res, 400, { error: "targetUserId is required" });
   }
 
   let conn;
@@ -109,37 +115,41 @@ export const addGroupMember = async (req, res, body, userId, chatId) => {
     // Check if requester is ADMIN or OWNER
     const memberCheck = await conn.execute(
       `SELECT ROLE FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :userId`,
-      [chatId, userId]
+      [chatId, userId],
     );
 
     const userRole = getRoleValue(memberCheck.rows[0]);
 
-    if (!memberCheck.rows.length || !['OWNER', 'ADMIN'].includes(userRole)) {
-      return sendResponse(res, 403, { error: 'Forbidden: Only group admins can add members' });
+    if (!memberCheck.rows.length || !["OWNER", "ADMIN"].includes(userRole)) {
+      return sendResponse(res, 403, {
+        error: "Forbidden: Only group admins can add members",
+      });
     }
 
     // Verify targetUserId is in the requester's CONTACTS
     const contactCheck = await conn.execute(
       `SELECT 1 FROM CONTACTS WHERE USER_ID = :userId AND CONTACT_USER_ID = :targetUserId`,
-      { userId, targetUserId }
+      { userId, targetUserId },
     );
 
     if (!contactCheck.rows.length) {
-      return sendResponse(res, 403, { error: 'You can only add people from your saved contacts' });
+      return sendResponse(res, 403, {
+        error: "You can only add people from your saved contacts",
+      });
     }
 
     await conn.execute(
       `INSERT INTO CHAT_MEMBER (CHAT_ID, USER_ID, ROLE)
-       SELECT :chatId, :targetUserId, :role
+       SELECT :chatId, :targetUserId, 'MEMBER'
        FROM DUAL
        WHERE NOT EXISTS (
          SELECT 1 FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :targetUserId
        )`,
-      { chatId, targetUserId, role },
-      { autoCommit: true }
+      { chatId, targetUserId },
+      { autoCommit: true },
     );
 
-    return sendResponse(res, 200, { message: 'Member added successfully' });
+    return sendResponse(res, 200, { message: "Member added successfully" });
   } catch (err) {
     markDatabaseError(res, err);
     return sendResponse(res, 500, { error: err.message });
@@ -149,60 +159,25 @@ export const addGroupMember = async (req, res, body, userId, chatId) => {
 };
 
 // 3. Create Assignment (Admin Only)
-export const createAssignment = async (req, res, body, userId, chatId) => {
-  const { title, description, dueDate } = body;
-
-  if (!title) {
-    return sendResponse(res, 400, { error: 'Assignment title is required' });
-  }
-
-  let conn;
-  try {
-    conn = await getConnection();
-
-    // Verify user is ADMIN or OWNER
-    const checkRole = await conn.execute(
-      `SELECT ROLE FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :userId`,
-      [chatId, userId]
-    );
-
-    const userRole = getRoleValue(checkRole.rows[0]);
-
-    if (!checkRole.rows.length || !['OWNER', 'ADMIN'].includes(userRole)) {
-      return sendResponse(res, 403, { error: 'Forbidden: Only group admins can post assignments' });
-    }
-
-    const result = await conn.execute(
-      `INSERT INTO ASSIGNMENT (CHAT_ID, CREATED_BY, TITLE, DESCRIPTION, DUE_DATE)
-       VALUES (:chatId, :userId, :title, :description, TO_TIMESTAMP(:dueDate, 'YYYY-MM-DD HH24:MI:SS'))
-       RETURNING ASSIGNMENT_ID INTO :assignmentId`,
-      {
-        chatId,
-        userId,
-        title,
-        description: description || null,
-        dueDate: dueDate || null,
-        assignmentId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
-      },
-      { autoCommit: true }
-    );
-
-    const assignmentId = result.outBinds.assignmentId[0];
-    return sendResponse(res, 201, { message: 'Assignment created successfully', assignmentId });
-  } catch (err) {
-    markDatabaseError(res, err);
-    return sendResponse(res, 500, { error: err.message });
-  } finally {
-    if (conn) await conn.close();
-  }
-};
+export const createAssignment = (req, res, body, userId, chatId) =>
+  handleCreateAssignment({ ...req, body, userId }, res, chatId, {
+    legacyDueDate: true,
+  });
 
 // 4. Submit Assignment (Supports Versioning)
-export const submitAssignment = async (req, res, body, userId, assignmentId) => {
+export const submitAssignment = async (
+  req,
+  res,
+  body,
+  userId,
+  assignmentId,
+) => {
   const { fileUrl, fileName, fileType, fileSize, note } = body;
 
   if (!fileUrl) {
-    return sendResponse(res, 400, { error: 'fileUrl from Cloudinary is required' });
+    return sendResponse(res, 400, {
+      error: "fileUrl from Cloudinary is required",
+    });
   }
 
   let conn;
@@ -212,18 +187,21 @@ export const submitAssignment = async (req, res, body, userId, assignmentId) => 
     // Check if locked
     const lockCheck = await conn.execute(
       `SELECT IS_LOCKED FROM ASSIGNMENT WHERE ASSIGNMENT_ID = :assignmentId`,
-      [assignmentId]
+      [assignmentId],
     );
 
     if (!lockCheck.rows.length) {
-      return sendResponse(res, 404, { error: 'Assignment not found' });
+      return sendResponse(res, 404, { error: "Assignment not found" });
     }
 
     const row = lockCheck.rows[0];
-    const isLocked = row.IS_LOCKED || row.is_locked || (Array.isArray(row) ? row[0] : null);
+    const isLocked =
+      row.IS_LOCKED || row.is_locked || (Array.isArray(row) ? row[0] : null);
 
-    if (isLocked === 'Y') {
-      return sendResponse(res, 403, { error: 'Submissions are locked by the administrator' });
+    if (isLocked === "Y") {
+      return sendResponse(res, 403, {
+        error: "Submissions are locked by the administrator",
+      });
     }
 
     // Insert submission with auto-incremented version number
@@ -241,12 +219,14 @@ export const submitAssignment = async (req, res, body, userId, assignmentId) => 
         fileName: fileName || null,
         fileType: fileType || null,
         fileSize: fileSize || null,
-        note: note || null
+        note: note || null,
       },
-      { autoCommit: true }
+      { autoCommit: true },
     );
 
-    return sendResponse(res, 201, { message: 'Assignment submitted successfully' });
+    return sendResponse(res, 201, {
+      message: "Assignment submitted successfully",
+    });
   } catch (err) {
     markDatabaseError(res, err);
     return sendResponse(res, 500, { error: err.message });
@@ -256,7 +236,13 @@ export const submitAssignment = async (req, res, body, userId, assignmentId) => 
 };
 
 // 5. Lock / Unlock Assignment (Admin Only)
-export const toggleAssignmentLock = async (req, res, body, userId, assignmentId) => {
+export const toggleAssignmentLock = async (
+  req,
+  res,
+  body,
+  userId,
+  assignmentId,
+) => {
   const { isLocked } = body; // 'Y' or 'N'
 
   let conn;
@@ -269,22 +255,26 @@ export const toggleAssignmentLock = async (req, res, body, userId, assignmentId)
        FROM CHAT_MEMBER cm
        JOIN ASSIGNMENT a ON cm.CHAT_ID = a.CHAT_ID
        WHERE a.ASSIGNMENT_ID = :assignmentId AND cm.USER_ID = :userId`,
-      [assignmentId, userId]
+      [assignmentId, userId],
     );
 
     const userRole = getRoleValue(adminCheck.rows[0]);
 
-    if (!adminCheck.rows.length || !['OWNER', 'ADMIN'].includes(userRole)) {
-      return sendResponse(res, 403, { error: 'Forbidden: Only admins can lock/unlock assignments' });
+    if (!adminCheck.rows.length || !["OWNER", "ADMIN"].includes(userRole)) {
+      return sendResponse(res, 403, {
+        error: "Forbidden: Only admins can lock/unlock assignments",
+      });
     }
 
     await conn.execute(
       `UPDATE ASSIGNMENT SET IS_LOCKED = :isLocked, UPDATED_AT = CURRENT_TIMESTAMP WHERE ASSIGNMENT_ID = :assignmentId`,
       { isLocked, assignmentId },
-      { autoCommit: true }
+      { autoCommit: true },
     );
 
-    return sendResponse(res, 200, { message: `Assignment status updated to locked=${isLocked}` });
+    return sendResponse(res, 200, {
+      message: `Assignment status updated to locked=${isLocked}`,
+    });
   } catch (err) {
     markDatabaseError(res, err);
     return sendResponse(res, 500, { error: err.message });
@@ -294,7 +284,12 @@ export const toggleAssignmentLock = async (req, res, body, userId, assignmentId)
 };
 
 // 6. Get All Submissions for an Assignment (Latest version per user)
-export const getAssignmentSubmissions = async (req, res, userId, assignmentId) => {
+export const getAssignmentSubmissions = async (
+  req,
+  res,
+  userId,
+  assignmentId,
+) => {
   let conn;
   try {
     conn = await getConnection();
@@ -311,7 +306,7 @@ export const getAssignmentSubmissions = async (req, res, userId, assignmentId) =
            WHERE ASSIGNMENT_ID = s.ASSIGNMENT_ID AND USER_ID = s.USER_ID
          )
        ORDER BY s.SUBMITTED_AT DESC`,
-      [assignmentId]
+      [assignmentId],
     );
 
     return sendResponse(res, 200, { submissions: result.rows });

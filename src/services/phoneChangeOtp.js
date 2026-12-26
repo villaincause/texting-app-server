@@ -35,7 +35,11 @@ export function createPhoneChangeOtp(deliver = sendSms, now = Date.now) {
 
       // reserve the request before sending so concurrent taps share the cooldown
       const code = randomInt(100000, 1000000).toString();
-      const challenge = { resendAt: now() + resendMs, expiresAt: 0, attempts: 5 };
+      const challenge = {
+        resendAt: now() + resendMs,
+        expiresAt: 0,
+        attempts: 5,
+      };
       pending.set(userId, challenge);
       const cleanup = setTimeout(() => {
         if (pending.get(userId) === challenge) pending.delete(userId);
@@ -54,8 +58,13 @@ export function createPhoneChangeOtp(deliver = sendSms, now = Date.now) {
 
     consume(userId, newPhone, code) {
       const challenge = pending.get(userId);
-      if (!challenge || challenge.expiresAt <= now() ||
-          !challenge.attempts || challenge.newPhone !== newPhone) return null;
+      if (
+        !challenge ||
+        challenge.expiresAt <= now() ||
+        !challenge.attempts ||
+        challenge.newPhone !== newPhone
+      )
+        return null;
 
       challenge.attempts -= 1;
       if (challenge.code !== code) return null;

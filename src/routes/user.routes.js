@@ -1,19 +1,22 @@
-import { authenticateToken } from '../middleware/auth.js';
-import { handlePhoneChange } from '../controllers/phoneChange.controller.js';
+import { authenticateToken } from "../middleware/auth.js";
+import { handlePhoneChange } from "../controllers/phoneChange.controller.js";
 import {
   handleGetProfile,
   handleUpdateProfile,
   handleGetUserById,
   handleBlockUser,
-  handleGetAllUsers // <-- Add this controller function
-} from '../controllers/user.controller.js';
+  handleGetAllUsers, // <-- Add this controller function
+} from "../controllers/user.controller.js";
 
 export async function handleUserRoutes(req, res) {
-  const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const parsedUrl = new URL(
+    req.url,
+    `http://${req.headers.host || "localhost"}`,
+  );
   const pathname = parsedUrl.pathname;
 
   // Allow both /api/user and /api/users
-  if (!pathname.startsWith('/api/user') && !pathname.startsWith('/api/users')) {
+  if (!pathname.startsWith("/api/user") && !pathname.startsWith("/api/users")) {
     return false;
   }
 
@@ -27,26 +30,37 @@ export async function handleUserRoutes(req, res) {
     return true;
   }
 
-  if (req.method === 'POST' &&
-      ['/api/user/profile/phone/send', '/api/user/profile/phone/verify'].includes(pathname)) {
-    await handlePhoneChange(req, res, pathname.endsWith('/verify'));
+  if (
+    req.method === "POST" &&
+    ["/api/user/profile/phone/send", "/api/user/profile/phone/verify"].includes(
+      pathname,
+    )
+  ) {
+    await handlePhoneChange(req, res, pathname.endsWith("/verify"));
     return true;
   }
 
   // GET /api/users - Fetch All Users
-  if ((pathname === '/api/users' || pathname === '/api/users/') && req.method === 'GET') {
-    if (typeof handleGetAllUsers === 'function') {
+  if (
+    (pathname === "/api/users" || pathname === "/api/users/") &&
+    req.method === "GET"
+  ) {
+    if (typeof handleGetAllUsers === "function") {
       await handleGetAllUsers(req, res);
     } else {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'handleGetAllUsers is not implemented in controller.' }));
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: "handleGetAllUsers is not implemented in controller.",
+        }),
+      );
     }
     return true;
   }
 
   // Profile Endpoints
-  if (pathname === '/api/user/profile' || pathname === '/api/user/profile/') {
-    if (req.method === 'GET') {
+  if (pathname === "/api/user/profile" || pathname === "/api/user/profile/") {
+    if (req.method === "GET") {
       await handleGetProfile(req, res);
       return true;
     }
@@ -59,7 +73,7 @@ export async function handleUserRoutes(req, res) {
 
   // Dynamic Route: /api/user/:id
   const match = pathname.match(/^\/api\/user\/([^\/]+)\/?$/);
-  if (match && req.method === 'GET') {
+  if (match && req.method === "GET") {
     const targetUserId = match[1];
     await handleGetUserById(req, res, targetUserId);
     return true;

@@ -16,15 +16,27 @@ const presetNames = new Map([
 export function normalizeWallpaper(wallpaper) {
   if (wallpaper?.type === "default") return { type: "default" };
 
-  if (wallpaper?.type === "color" && typeof wallpaper.color === "string" && /^#[0-9a-f]{6}$/i.test(wallpaper.color)) {
+  if (
+    wallpaper?.type === "color" &&
+    typeof wallpaper.color === "string" &&
+    /^#[0-9a-f]{6}$/i.test(wallpaper.color)
+  ) {
     const color = wallpaper.color.toUpperCase();
-    return { type: "color", color, label: presetNames.get(color) || "Custom Color" };
+    return {
+      type: "color",
+      color,
+      label: presetNames.get(color) || "Custom Color",
+    };
   }
 
   if (wallpaper?.type === "image" && typeof wallpaper.uri === "string") {
     try {
       const url = new URL(wallpaper.uri);
-      if (["https:", "http:"].includes(url.protocol) && !url.username && !url.password) {
+      if (
+        ["https:", "http:"].includes(url.protocol) &&
+        !url.username &&
+        !url.password
+      ) {
         return { type: "image", uri: url.href };
       }
     } catch {
@@ -37,8 +49,10 @@ export function normalizeWallpaper(wallpaper) {
 
 export function readStoredWallpaper(value) {
   if (!value) return { type: "default" };
-  if (value.startsWith("#")) return normalizeWallpaper({ type: "color", color: value });
-  if (value.startsWith("http")) return normalizeWallpaper({ type: "image", uri: value });
+  if (value.startsWith("#"))
+    return normalizeWallpaper({ type: "color", color: value });
+  if (value.startsWith("http"))
+    return normalizeWallpaper({ type: "image", uri: value });
   try {
     return normalizeWallpaper(JSON.parse(value));
   } catch {
@@ -47,7 +61,8 @@ export function readStoredWallpaper(value) {
 }
 
 export function formatWallpaperNotice(name, wallpaper) {
-  if (wallpaper.type === "default") return `${name} reset the wallpaper to Default Pattern.`;
+  if (wallpaper.type === "default")
+    return `${name} reset the wallpaper to Default Pattern.`;
   const label = wallpaper.type === "image" ? "a custom photo" : wallpaper.label;
   return `${name} changed the wallpaper to ${label}.`;
 }
@@ -77,7 +92,9 @@ export function decodeChatMessage(value) {
     }
   }
   return {
-    text: decryptText(isWallpaperNotice(value) ? value.slice(noticePrefix.length) : value),
+    text: decryptText(
+      isWallpaperNotice(value) ? value.slice(noticePrefix.length) : value,
+    ),
     ranges: [],
   };
 }

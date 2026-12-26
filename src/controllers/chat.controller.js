@@ -2,7 +2,11 @@ import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { visiblePhoneSql } from "../utils/phonePrivacy.js";
-import { getIO, isUserOnline, notifyChatListChanged } from "../socket/socket.js";
+import {
+  getIO,
+  isUserOnline,
+  notifyChatListChanged,
+} from "../socket/socket.js";
 import { decryptText } from "../utils/encryption.js";
 import {
   decodeChatMessageText,
@@ -166,6 +170,7 @@ export async function handleGetUserChats(req, res) {
         ) END AS MEMBER_COUNT,
         gm.GROUP_TYPE,
         gm.DESCRIPTION AS GROUP_DESCRIPTION,
+        gm.PROFILE_PICTURE AS GROUP_PROFILE_PICTURE,
         lm.MESSAGE_ID AS LAST_MESSAGE_ID,
         lm.MESSAGE_TEXT AS LAST_MESSAGE_TEXT,
         lm.MESSAGE_TYPE AS LAST_MESSAGE_TYPE,
@@ -222,19 +227,22 @@ export async function handleGetUserChats(req, res) {
         ${requestedId === null ? "" : "AND c.CHAT_ID = :chatId"}
         ${category === "groups" ? "AND c.CHAT_TYPE = 'GROUP'" : ""}
     `;
-    const order = "NVL(LAST_MESSAGE_SENT_AT, CREATED_AT) DESC, LAST_MESSAGE_ID DESC NULLS LAST, CHAT_ID DESC";
+    const order =
+      "NVL(LAST_MESSAGE_SENT_AT, CREATED_AT) DESC, LAST_MESSAGE_ID DESC NULLS LAST, CHAT_ID DESC";
     const filtered = `SELECT * FROM eligible ${category === "unread" ? "WHERE UNREAD_COUNT > 0" : ""}`;
     // encrypted previews still need application-side matching
     const sql = `WITH eligible AS (${eligibleSql}), filtered AS (${filtered})
-      ${search
-        ? `SELECT * FROM filtered ORDER BY ${order}`
-        : `SELECT totals.TOTAL_CHAT_COUNT, page.*
+      ${
+        search
+          ? `SELECT * FROM filtered ORDER BY ${order}`
+          : `SELECT totals.TOTAL_CHAT_COUNT, page.*
            FROM (SELECT COUNT(*) AS TOTAL_CHAT_COUNT FROM filtered) totals
            LEFT JOIN (
              SELECT * FROM filtered ORDER BY ${order}
              OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY
            ) page ON 1 = 1
-           ORDER BY ${order}`}`;
+           ORDER BY ${order}`
+      }`;
 
     const result = await connection.execute(
       sql,
@@ -252,7 +260,11 @@ export async function handleGetUserChats(req, res) {
     const pagedChats = [];
     let total = search ? 0 : Number(result.rows?.[0]?.TOTAL_CHAT_COUNT ?? 0);
 
-    for (const { TOTAL_CHAT_COUNT, SAVED_CONTACT_NAME, ...row } of result.rows || []) {
+    for (const {
+      TOTAL_CHAT_COUNT,
+      SAVED_CONTACT_NAME,
+      ...row
+    } of result.rows || []) {
       if (row.CHAT_ID == null) continue;
       const isGroup = row.CHAT_TYPE === "GROUP";
       const savedContactName = SAVED_CONTACT_NAME;
@@ -427,7 +439,7 @@ export async function handleGetGroupMembers(req, res, chatId) {
 // Add Member(s) to a Group Chat (Restricted to requester's saved CONTACTS)
 export async function handleAddGroupMember(req, res, chatId) {
   const currentUserId = req.user?.userId || req.userId;
-  const { targetUserId, memberIds, role } = req.body || {};
+  const { targetUserId, memberIds } = req.body || {};
 
   const rawTargetIds =
     memberIds && Array.isArray(memberIds)
@@ -510,7 +522,7 @@ export async function handleAddGroupMember(req, res, chatId) {
 
     const insertSql = `
       INSERT INTO CHAT_MEMBER (CHAT_ID, USER_ID, ROLE, JOINED_AT)
-      SELECT :chatId, :targetUserId, :role, SYSDATE
+      SELECT :chatId, :targetUserId, 'MEMBER', SYSDATE
       FROM DUAL
       WHERE EXISTS (
         SELECT 1
@@ -525,14 +537,11 @@ export async function handleAddGroupMember(req, res, chatId) {
     `;
 
     let totalInserted = 0;
-    const assignedRole = role || "MEMBER";
-
     for (const uid of targetIds) {
       const result = await connection.execute(insertSql, {
         chatId: Number(chatId),
         currentUserId: Number(currentUserId),
         targetUserId: uid,
-        role: assignedRole,
       });
       totalInserted += result.rowsAffected;
     }
@@ -603,9 +612,9 @@ export async function handleLeaveGroup(req, res, chatId) {
 
     // Verify chat exists and is a GROUP
     const chatRes = await connection.execute(
-      `SELECT CHAT_TYPE FROM CHAT WHERE CHAT_ID = :chatId`,
+      `SELECT CHAT_TYPE FROM CHAT WHERE CHAT_ID = :chatId FOR UPDATE`,
       { chatId: numericChatId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT, autoCommit: false },
     );
 
     if (!chatRes.rows || chatRes.rows.length === 0) {
@@ -962,7 +971,8 @@ export async function handleGetStarredMessages(req, res, chatId) {
 
     for (const r of rows) {
       if (r.MESSAGE_TEXT) {
-        if (isWallpaperNotice(r.MESSAGE_TEXT)) r.MESSAGE_TYPE = WALLPAPER_CHANGE_TYPE;
+        if (isWallpaperNotice(r.MESSAGE_TEXT))
+          r.MESSAGE_TYPE = WALLPAPER_CHANGE_TYPE;
         r.MESSAGE_TEXT = decodeChatMessageText(r.MESSAGE_TEXT);
       }
     }
@@ -1003,8 +1013,7 @@ export async function handleGetStarredMessages(req, res, chatId) {
       });
     }
 
-    const nextCursor =
-      rows.length > 0 ? rows[rows.length - 1].STAR_ID : null;
+    const nextCursor = rows.length > 0 ? rows[rows.length - 1].STAR_ID : null;
 
     if (!res.headersSent) {
       res.writeHead(200);
@@ -1040,7 +1049,11 @@ export async function handleUpdateChatWallpaper(req, res, chatId) {
   const numericChatId = Number(chatId);
   const wallpaper = normalizeWallpaper(req.body?.wallpaper);
 
-  if (!Number.isSafeInteger(numericChatId) || numericChatId <= 0 || !wallpaper) {
+  if (
+    !Number.isSafeInteger(numericChatId) ||
+    numericChatId <= 0 ||
+    !wallpaper
+  ) {
     if (!res.headersSent) {
       res.writeHead(400);
       return res.end(JSON.stringify({ error: "Invalid wallpaper payload." }));
@@ -1124,7 +1137,10 @@ export async function handleUpdateChatWallpaper(req, res, chatId) {
       try {
         await notifyChatListChanged(connection, numericChatId);
         const room = getIO().to(`chat_${numericChatId}`);
-        room.emit("chat_wallpaper_updated", { chatId: numericChatId, wallpaper });
+        room.emit("chat_wallpaper_updated", {
+          chatId: numericChatId,
+          wallpaper,
+        });
         room.emit("receive_message", {
           MESSAGE_ID: messageId,
           CHAT_ID: numericChatId,

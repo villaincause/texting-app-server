@@ -33,13 +33,18 @@ export function findGroupMentions(text, members, senderId) {
 
   for (const match of text.matchAll(pattern)) {
     const alias = match[2].toLowerCase();
-    const ids = (aliases.get(alias) || [])
-      .filter((id) => Number(id) !== Number(senderId));
+    const ids = (aliases.get(alias) || []).filter(
+      (id) => Number(id) !== Number(senderId),
+    );
     if (!ids.length) continue;
 
     // keep the user id stable if the mentioned account changes its name
     const target = alias === adminAlias ? adminAlias : Number(ids[0]);
-    ranges.push([match.index + match[1].length, match.index + match[0].length, target]);
+    ranges.push([
+      match.index + match[1].length,
+      match.index + match[0].length,
+      target,
+    ]);
     ids.forEach((id) => recipientIds.add(Number(id)));
   }
   return { ranges, recipientIds };

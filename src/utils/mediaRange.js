@@ -5,7 +5,9 @@ export function resolveByteRange(header, length) {
 
   if (!match[1]) {
     const suffix = Number(match[2]);
-    return suffix > 0 ? { start: Math.max(0, length - suffix), end: length - 1 } : false;
+    return suffix > 0
+      ? { start: Math.max(0, length - suffix), end: length - 1 }
+      : false;
   }
 
   const start = Number(match[1]);

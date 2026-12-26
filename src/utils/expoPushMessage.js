@@ -38,6 +38,7 @@ export function buildExpoPushMessage(device, payload, cloudName) {
       type: payload.type,
       chatId: payload.chatId,
       assignmentId: payload.assignmentId,
+      ...(payload.noticeId ? { noticeId: payload.noticeId } : {}),
     },
   };
 

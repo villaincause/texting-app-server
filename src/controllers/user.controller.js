@@ -280,15 +280,26 @@ export async function handleUpdateProfile(req, res) {
              OR USERNAME_CHANGED_AT + INTERVAL '15' DAY <= SYSTIMESTAMP)
     `;
 
-    const result = await connection.execute(sql, { ...values, userId }, { autoCommit: true });
+    const result = await connection.execute(
+      sql,
+      { ...values, userId },
+      { autoCommit: true },
+    );
 
     if (result.rowsAffected === 0) {
-      const account = await connection.execute("SELECT 1 FROM USERS WHERE USER_ID = :userId", { userId });
+      const account = await connection.execute(
+        "SELECT 1 FROM USERS WHERE USER_ID = :userId",
+        { userId },
+      );
       const exists = account.rows.length > 0;
       res.writeHead(exists ? 409 : 404, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({
-        error: exists ? "You can change your username once every 15 days." : "User not found",
-      }));
+      return res.end(
+        JSON.stringify({
+          error: exists
+            ? "You can change your username once every 15 days."
+            : "User not found",
+        }),
+      );
     }
 
     res.writeHead(200);
@@ -296,7 +307,11 @@ export async function handleUpdateProfile(req, res) {
   } catch (err) {
     if (err.errorNum === 1) {
       res.writeHead(409, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ error: "That email address or username is already in use." }));
+      return res.end(
+        JSON.stringify({
+          error: "That email address or username is already in use.",
+        }),
+      );
     }
     console.error("Update Profile Error:", err.code || err.name);
     if (connection) {
@@ -327,7 +342,11 @@ export async function handleUpdateProfile(req, res) {
 export async function handleBlockUser(req, res, targetId) {
   const userId = Number(req.user.userId);
   const blockedId = Number(targetId);
-  if (!Number.isSafeInteger(blockedId) || blockedId <= 0 || blockedId === userId) {
+  if (
+    !Number.isSafeInteger(blockedId) ||
+    blockedId <= 0 ||
+    blockedId === userId
+  ) {
     res.writeHead(400);
     return res.end(JSON.stringify({ error: "Choose another user to block." }));
   }
@@ -342,9 +361,11 @@ export async function handleBlockUser(req, res, targetId) {
       { autoCommit: true },
     );
     res.writeHead(result.rowsAffected ? 200 : 404);
-    return res.end(JSON.stringify(result.rowsAffected
-      ? { blocked: true }
-      : { error: "User not found." }));
+    return res.end(
+      JSON.stringify(
+        result.rowsAffected ? { blocked: true } : { error: "User not found." },
+      ),
+    );
   } catch (error) {
     if (error.errorNum === 1) {
       res.writeHead(200);

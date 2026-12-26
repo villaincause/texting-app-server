@@ -40,9 +40,7 @@ export function parseCloudinaryAsset(rawUrl) {
 
   // Cloudinary keeps file extensions on 'raw' assets, but strips them on 'image' and 'video'
   const publicId =
-    resourceType === "raw"
-      ? pathWithExt
-      : pathWithExt.replace(/\.[^./]+$/, "");
+    resourceType === "raw" ? pathWithExt : pathWithExt.replace(/\.[^./]+$/, "");
 
   return { publicId, resourceType };
 }

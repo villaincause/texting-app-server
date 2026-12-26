@@ -42,10 +42,13 @@ export const handleGetMediaFile = async (req, res) => {
       res.writeHead(400);
       return res.end(JSON.stringify({ message: "Invalid media URL" }));
     }
-    if (target.origin !== "https://res.cloudinary.com" ||
-        !target.pathname.startsWith(`/${config.CLOUDINARY_CLOUD_NAME}/`) ||
-        !/^\/[^/]+\/(?:image|video|raw)\/upload\//.test(target.pathname) ||
-        target.username || target.password) {
+    if (
+      target.origin !== "https://res.cloudinary.com" ||
+      !target.pathname.startsWith(`/${config.CLOUDINARY_CLOUD_NAME}/`) ||
+      !/^\/[^/]+\/(?:image|video|raw)\/upload\//.test(target.pathname) ||
+      target.username ||
+      target.password
+    ) {
       res.writeHead(400);
       return res.end(JSON.stringify({ message: "Unsupported media URL" }));
     }
@@ -66,7 +69,10 @@ export const handleGetMediaFile = async (req, res) => {
     let fetchRes = await fetch(decodedTargetUrl, upstreamOptions);
 
     // only legacy upload-type PDFs use the signed Cloudinary fallback
-    const pdf = /^\/[^/]+\/(image|raw)\/upload\/(?:v\d+\/)?([A-Za-z0-9_/-]+)\.pdf$/i.exec(target.pathname);
+    const pdf =
+      /^\/[^/]+\/(image|raw)\/upload\/(?:v\d+\/)?([A-Za-z0-9_/-]+)\.pdf$/i.exec(
+        target.pathname,
+      );
     if ([401, 403].includes(fetchRes.status) && pdf) {
       const [, resourceType, publicId] = pdf;
       await fetchRes.body?.cancel();
@@ -81,7 +87,8 @@ export const handleGetMediaFile = async (req, res) => {
     if (!fetchRes.ok) {
       const contentRange = fetchRes.headers.get("content-range");
       await fetchRes.body?.cancel();
-      if (fetchRes.status === 416 && contentRange) res.setHeader("Content-Range", contentRange);
+      if (fetchRes.status === 416 && contentRange)
+        res.setHeader("Content-Range", contentRange);
       if (!res.headersSent) {
         res.writeHead(fetchRes.status);
         return res.end(
@@ -106,11 +113,17 @@ export const handleGetMediaFile = async (req, res) => {
 
     const contentLength = fetchRes.headers.get("content-length");
     const contentRange = fetchRes.headers.get("content-range");
-    const identity = !fetchRes.headers.get("content-encoding") ||
+    const identity =
+      !fetchRes.headers.get("content-encoding") ||
       fetchRes.headers.get("content-encoding") === "identity";
-    const length = contentLength !== null && identity ? Number(contentLength) : null;
+    const length =
+      contentLength !== null && identity ? Number(contentLength) : null;
     const canSlice = Number.isSafeInteger(length) && length >= 0;
-    if (canSlice || fetchRes.status === 206 || fetchRes.headers.get("accept-ranges") === "bytes") {
+    if (
+      canSlice ||
+      fetchRes.status === 206 ||
+      fetchRes.headers.get("accept-ranges") === "bytes"
+    ) {
       res.setHeader("Accept-Ranges", "bytes");
     }
 
@@ -124,10 +137,16 @@ export const handleGetMediaFile = async (req, res) => {
         return res.end();
       }
       if (range && fetchRes.body) {
-        res.setHeader("Content-Range", `bytes ${range.start}-${range.end}/${length}`);
+        res.setHeader(
+          "Content-Range",
+          `bytes ${range.start}-${range.end}/${length}`,
+        );
         res.setHeader("Content-Length", range.end - range.start + 1);
         res.writeHead(206);
-        await pipeline(Readable.from(sliceByteStream(fetchRes.body, range)), res);
+        await pipeline(
+          Readable.from(sliceByteStream(fetchRes.body, range)),
+          res,
+        );
         return;
       }
     }

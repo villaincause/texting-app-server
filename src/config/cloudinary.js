@@ -1,4 +1,4 @@
-import { v2 as cloudinary } from 'cloudinary';
+import { v2 as cloudinary } from "cloudinary";
 
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
@@ -12,19 +12,23 @@ cloudinary.config({
  * @param {string} fileName - Original name of the uploaded file
  * @param {string} folder - Destination folder in Cloudinary
  */
-export async function uploadToCloudinary(fileBuffer, fileName, folder = 'chat_app') {
+export async function uploadToCloudinary(
+  fileBuffer,
+  fileName,
+  folder = "chat_app",
+) {
   return new Promise((resolve, reject) => {
     const stream = cloudinary.uploader.upload_stream(
       {
         folder,
-        resource_type: 'auto',
+        resource_type: "auto",
         use_filename: true,
-        public_id: `${Date.now()}_${fileName.replace(/\.[^/.]+$/, '')}`,
+        public_id: `${Date.now()}_${fileName.replace(/\.[^/.]+$/, "")}`,
       },
       (error, result) => {
         if (error) return reject(error);
         resolve(result);
-      }
+      },
     );
     stream.end(fileBuffer);
   });
