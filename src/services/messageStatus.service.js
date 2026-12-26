@@ -277,6 +277,7 @@ export async function markMessageSeen(messageId, userId) {
   }
 }
 
+// records that the user has seen the chat
 export async function markChatSeen(connection, { chatId, userId, throughId }) {
   // only mark messages through the latest message loaded by the reader
   const eligibleMessages = `SELECT m.MESSAGE_ID, :userId AS USER_ID

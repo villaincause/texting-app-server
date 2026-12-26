@@ -1,3 +1,4 @@
+-- adds client message ids for matching sends and retries
 ALTER TABLE MESSAGE ADD CLIENT_MESSAGE_ID VARCHAR2(64);
 
 -- legacy rows are omitted from the index because all three expressions are null

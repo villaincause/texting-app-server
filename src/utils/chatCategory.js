@@ -1,3 +1,4 @@
+// maps chat categories to their matching chat types
 export function matchesChatCategory(chat, category) {
   switch (category) {
     case "unread":

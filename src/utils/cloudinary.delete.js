@@ -8,6 +8,7 @@ if (process.env.CLOUDINARY_CLOUD_NAME) {
   });
 }
 
+// parses cloudinary asset
 export function parseCloudinaryAsset(rawUrl) {
   if (!rawUrl) return null;
 
@@ -45,6 +46,7 @@ export function parseCloudinaryAsset(rawUrl) {
   return { publicId, resourceType };
 }
 
+// deletes cloudinary assets
 export async function destroyCloudinaryAssets(urls = []) {
   const uniqueAssets = new Map();
 

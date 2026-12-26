@@ -7,6 +7,7 @@ import {
   getAssignmentSubmissions,
 } from "../controllers/group.controller.js";
 
+// routes group requests to their handlers
 export const handleGroupRoutes = async (req, res, userId) => {
   const { method, url, body } = req; // <--- Use req.body parsed by app.js
 

@@ -14,6 +14,7 @@ function respond(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+// edits group
 async function editGroup(req, res, chatId, edit) {
   const userId = Number(req.user?.userId || req.userId);
   if (!Number.isSafeInteger(chatId) || chatId <= 0) {
@@ -85,6 +86,7 @@ async function editGroup(req, res, chatId, edit) {
   }
 }
 
+// updates group profile
 export async function updateGroupProfile(req, res, chatId) {
   const { description, profilePicture } = req.body || {};
   const hasDescription = description !== undefined;
@@ -183,6 +185,7 @@ export async function updateGroupProfile(req, res, chatId) {
   );
 }
 
+// updates group member
 export async function updateGroupMember(req, res, chatId, targetUserId) {
   const remove = req.method === "DELETE";
   if (

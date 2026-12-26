@@ -4,6 +4,7 @@ import {
   handleSyncContacts,
 } from "../controllers/contact.controller.js";
 
+// routes contact requests to their handlers
 export async function handleContactRoutes(req, res) {
   const parsedUrl = new URL(
     req.url,

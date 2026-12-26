@@ -10,12 +10,14 @@ const OTP_PURPOSES = Object.freeze({
   REGISTRATION: "REGISTRATION",
 });
 
+// normalizes phone number
 function normalizePhoneNumber(phoneNumber) {
   return typeof phoneNumber === "string"
     ? phoneNumber.replace(/\s/g, "").trim()
     : phoneNumber;
 }
 
+// builds a lookup key for a verification code
 function createOtpKey(phoneNumber, purpose) {
   return `${purpose}:${phoneNumber}`;
 }
@@ -101,6 +103,7 @@ export const generateOTP = async (phoneNumber, purpose) => {
   return true;
 };
 
+// checks the submitted one-time code
 export const verifyOTP = (phoneNumber, otp, purpose) => {
   const cleanPhoneNumber = normalizePhoneNumber(phoneNumber);
 

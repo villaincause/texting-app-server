@@ -2,8 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { getConnection } from "../config/database.js";
 import { generateToken } from "../utils/jwt.js";
 
+// builds the socket room name for a device session
 export const linkedDeviceRoom = (id) => `linked_device_${id}`;
 
+// runs a device operation and releases its database connection
 async function withConnection(task) {
   const connection = await getConnection();
   try {
@@ -13,6 +15,7 @@ async function withConnection(task) {
   }
 }
 
+// maps a device session row to response fields
 function deviceFields(req) {
   const name = req.body?.deviceName;
   const details = req.headers["user-agent"];
@@ -28,6 +31,7 @@ function deviceFields(req) {
   };
 }
 
+// creates device session
 export async function createDeviceSession(connection, req, userId, username) {
   const id = randomUUID();
   await connection.execute(
@@ -39,6 +43,7 @@ export async function createDeviceSession(connection, req, userId, username) {
   return generateToken({ userId, username, deviceSessionId: id });
 }
 
+// resolves device session
 export function resolveDeviceSession(claims, token) {
   const explicitId = claims.deviceSessionId || claims.linkedDeviceId;
   if (explicitId) return { id: explicitId, legacy: false };
@@ -48,6 +53,7 @@ export function resolveDeviceSession(claims, token) {
   return { id, legacy: true };
 }
 
+// authorizes device session
 export async function authorizeDeviceSession(claims, token, req) {
   const { id, legacy } = resolveDeviceSession(claims, token);
   const userId = claims.userId || claims.id;
@@ -82,6 +88,7 @@ export async function authorizeDeviceSession(claims, token, req) {
   });
 }
 
+// lists linked devices
 export function listLinkedDevices(userId) {
   return withConnection(async (connection) => {
     const { rows } = await connection.execute(
@@ -96,6 +103,7 @@ export function listLinkedDevices(userId) {
   });
 }
 
+// removes linked device
 export function removeLinkedDevice(userId, id) {
   return withConnection((connection) =>
     connection.execute(

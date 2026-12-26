@@ -3,6 +3,7 @@ import { getConnection } from "../config/database.js";
 import { markDatabaseError } from "../utils/database-error.js";
 import { GroupRoleError, respondRoleError } from "../utils/groupRoles.js";
 
+// handles requests to list or change group roles
 export async function handleGroupRoles(req, res, chatId, section, id) {
   const userId = req.user.userId;
   const { name, color, roleId } = req.body || {};

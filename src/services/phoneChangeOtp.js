@@ -4,6 +4,7 @@ import { config } from "../config/env.js";
 const expiryMs = 5 * 60_000;
 const resendMs = 60_000;
 
+// sends sms
 async function sendSms(phoneNumber, code) {
   if (!config.BULKSMSBD_API_KEY || !config.BULKSMSBD_SENDER_ID) {
     throw new Error("BulkSMSBD credentials are missing");
@@ -26,6 +27,7 @@ async function sendSms(phoneNumber, code) {
   }
 }
 
+// creates phone change otp
 export function createPhoneChangeOtp(deliver = sendSms, now = Date.now) {
   const pending = new Map();
 

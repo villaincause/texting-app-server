@@ -1,5 +1,6 @@
 const adminAlias = "admin";
 
+// finds group mentions
 export function findGroupMentions(text, members, senderId) {
   const ranges = [];
   const recipientIds = new Set();

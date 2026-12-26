@@ -22,6 +22,7 @@ import {
 } from "../utils/wallpaperActivity.js";
 import { findGroupMentions } from "../utils/groupMentions.js";
 
+// loads mention members
 async function loadMentionMembers(connection, chatId, senderId) {
   const { rows } = await connection.execute(
     `SELECT cm.USER_ID, u.USERNAME, u.FULL_NAME, cm.ROLE
@@ -40,6 +41,7 @@ async function loadMentionMembers(connection, chatId, senderId) {
   return rows;
 }
 
+// decodes message content
 function decodeMessageContent(message) {
   const { text, ranges } = decodeChatMessage(
     message.DELETED_FOR_ALL === "Y" ? null : message.MESSAGE_TEXT,
@@ -48,6 +50,7 @@ function decodeMessageContent(message) {
   message.MENTION_RANGES = ranges;
 }
 
+// builds the notification text for a mention
 function mentionNotification(senderLabel, text) {
   return {
     title: `${[...senderLabel].slice(0, 20).join("")} mentioned you`,

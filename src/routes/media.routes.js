@@ -5,6 +5,7 @@ import {
   handleUploadProfilePicture,
 } from "../controllers/media.controller.js";
 
+// routes media requests to their handlers
 export const handleMediaRoutes = async (req, res) => {
   // Remove the query string, if one exists.
   const pathname = req.url.split("?")[0];

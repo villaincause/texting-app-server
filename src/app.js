@@ -19,6 +19,7 @@ import { handleSearchRoutes } from "./routes/search.routes.js";
 import { initializeSocket } from "./socket/socket.js";
 import { startAssignmentReminderScheduler } from "./services/assignment.reminder.js";
 
+// http server startup and request routing
 const PORT = config.PORT;
 
 // Set OracleDB fetchAsString for CLOBs to avoid stream handling issues

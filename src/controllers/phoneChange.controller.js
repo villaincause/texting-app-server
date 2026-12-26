@@ -3,11 +3,13 @@ import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { phoneChangeOtp } from "../services/phoneChangeOtp.js";
 
+// sends json
 function sendJson(res, status, body) {
   res.writeHead(status, { "Content-Type": "application/json" });
   return res.end(JSON.stringify(body));
 }
 
+// handles phone change verification and updates
 export async function handlePhoneChange(req, res, verify) {
   const { userId } = req.user;
   const { phoneNumber, otp } = req.body || {};

@@ -1,3 +1,4 @@
+// chooses the avatar to include with a push notification
 function notificationAvatar(profilePicture, cloudName) {
   if (typeof profilePicture !== "string" || !cloudName) return null;
 
@@ -24,6 +25,7 @@ function notificationAvatar(profilePicture, cloudName) {
   return url.href;
 }
 
+// builds expo push message
 export function buildExpoPushMessage(device, payload, cloudName) {
   const message = {
     to: device.token,

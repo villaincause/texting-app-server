@@ -106,12 +106,14 @@ export async function receiveAttachment(req, path, signal) {
   return received;
 }
 
+// discards asset
 function discardAsset(asset) {
   return cloudinary.uploader
     .destroy(asset.public_id, { resource_type: asset.resource_type })
     .catch(() => console.warn("Could not remove cancelled upload."));
 }
 
+// stores attachment
 function storeAttachment(path, file, signal) {
   const resourceType =
     file.kind === "document"
@@ -144,6 +146,7 @@ function storeAttachment(path, file, signal) {
   });
 }
 
+// writes the upload result to the response
 function sendResult(res, status, body) {
   if (res.destroyed) return;
   if (status >= 400) res.setHeader("Connection", "close");
@@ -151,6 +154,7 @@ function sendResult(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
+// uploads attachment
 export async function handleUploadAttachment(req, res) {
   const userId = String(req.user.userId);
   if (activeUsers.has(userId)) {

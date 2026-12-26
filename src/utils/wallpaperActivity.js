@@ -13,6 +13,7 @@ const presetNames = new Map([
   ["#E8EEF5", "Soft Mist"],
 ]);
 
+// normalizes wallpaper
 export function normalizeWallpaper(wallpaper) {
   if (wallpaper?.type === "default") return { type: "default" };
 
@@ -47,6 +48,7 @@ export function normalizeWallpaper(wallpaper) {
   return null;
 }
 
+// reads stored wallpaper
 export function readStoredWallpaper(value) {
   if (!value) return { type: "default" };
   if (value.startsWith("#"))
@@ -60,6 +62,7 @@ export function readStoredWallpaper(value) {
   }
 }
 
+// formats wallpaper notice
 export function formatWallpaperNotice(name, wallpaper) {
   if (wallpaper.type === "default")
     return `${name} reset the wallpaper to Default Pattern.`;
@@ -67,10 +70,12 @@ export function formatWallpaperNotice(name, wallpaper) {
   return `${name} changed the wallpaper to ${label}.`;
 }
 
+// encodes wallpaper notice
 export function encodeWallpaperNotice(text) {
   return noticePrefix + encryptText(text);
 }
 
+// detects a message that records a wallpaper change
 export function isWallpaperNotice(value) {
   return typeof value === "string" && value.startsWith(noticePrefix);
 }
@@ -80,6 +85,7 @@ export function encodeMentionedMessage(text, ranges) {
   return mentionPrefix + encryptText(JSON.stringify({ text, ranges }));
 }
 
+// decodes chat message
 export function decodeChatMessage(value) {
   if (typeof value === "string" && value.startsWith(mentionPrefix)) {
     const encrypted = value.slice(mentionPrefix.length);
@@ -99,6 +105,7 @@ export function decodeChatMessage(value) {
   };
 }
 
+// decodes chat message text
 export function decodeChatMessageText(value) {
   return decodeChatMessage(value).text;
 }

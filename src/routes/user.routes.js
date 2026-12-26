@@ -8,6 +8,7 @@ import {
   handleGetAllUsers, // <-- Add this controller function
 } from "../controllers/user.controller.js";
 
+// routes user requests to their handlers
 export async function handleUserRoutes(req, res) {
   const parsedUrl = new URL(
     req.url,

@@ -3,6 +3,7 @@ export function createTaskLimiter(concurrency, maxPending = Infinity) {
   const pending = [];
   let active = 0;
 
+  // starts queued tasks as slots become available
   function drain() {
     while (active < concurrency && pending.length) {
       const { task, resolve, reject } = pending.shift();

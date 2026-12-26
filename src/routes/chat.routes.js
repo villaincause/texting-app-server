@@ -23,6 +23,7 @@ import {
   handleGetAssignmentSubmissions,
 } from "../controllers/info.controller.js";
 
+// routes chat requests to their handlers
 export async function handleChatRoutes(req, res) {
   const parsedUrl = new URL(
     req.url,

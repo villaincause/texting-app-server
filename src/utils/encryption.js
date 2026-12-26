@@ -6,6 +6,7 @@ const IV_LENGTH = 12; // 96-bit NIST-recommended IV for GCM
 
 let cachedKey = null;
 
+// gets encryption key
 function getEncryptionKey() {
   if (cachedKey) return cachedKey;
 
@@ -20,10 +21,12 @@ function getEncryptionKey() {
   return cachedKey;
 }
 
+// detects text stored with the encryption prefix
 export function isEncrypted(value) {
   return typeof value === "string" && value.startsWith(PREFIX);
 }
 
+// encrypts text
 export function encryptText(plainText) {
   if (plainText === null || plainText === undefined) {
     return null;
@@ -47,6 +50,7 @@ export function encryptText(plainText) {
   return `${PREFIX}${iv.toString("base64")}:${authTag.toString("base64")}:${encrypted.toString("base64")}`;
 }
 
+// decrypts text
 export function decryptText(cipherText) {
   if (cipherText === null || cipherText === undefined) {
     return cipherText;

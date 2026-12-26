@@ -339,6 +339,7 @@ export async function handleUpdateProfile(req, res) {
   }
 }
 
+// blocks another user for the signed-in account
 export async function handleBlockUser(req, res, targetId) {
   const userId = Number(req.user.userId);
   const blockedId = Number(targetId);

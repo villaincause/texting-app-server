@@ -1,3 +1,4 @@
+-- adds stored profile settings and contact phone matches
 ALTER TABLE USERS ADD (
     USERNAME_CHANGED_AT TIMESTAMP WITH TIME ZONE,
     PHONE_VISIBILITY VARCHAR2(10) DEFAULT 'PRIVATE' NOT NULL

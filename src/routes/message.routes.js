@@ -7,6 +7,7 @@ import {
   handleDeleteMessage,
 } from "../controllers/message.controller.js";
 
+// routes message requests to their handlers
 export async function handleMessageRoutes(req, res) {
   const parsedUrl = new URL(
     req.url,

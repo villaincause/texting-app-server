@@ -5,11 +5,13 @@ import {
   removeLinkedDevice,
 } from "../services/linkedDevices.js";
 
+// routes linked device requests to their handlers
 export async function handleLinkedDeviceRoutes(req, res, io) {
   const root = "/api/auth/linked-devices";
   const path = req.url;
   if (path !== root && !path.startsWith(root + "/")) return false;
 
+  // writes the linked device response
   function send(status, data) {
     res.setHeader("Cache-Control", "no-store");
     res.writeHead(status);

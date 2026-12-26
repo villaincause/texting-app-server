@@ -17,6 +17,7 @@ let io = null;
 
 const onlineUsers = new Map();
 
+// adds user socket
 const addUserSocket = (userId, socketId) => {
   const numericUserId = Number(userId);
 
@@ -27,6 +28,7 @@ const addUserSocket = (userId, socketId) => {
   onlineUsers.get(numericUserId).add(socketId);
 };
 
+// removes user socket
 const removeUserSocket = (userId, socketId) => {
   const numericUserId = Number(userId);
   const sockets = onlineUsers.get(numericUserId);
@@ -45,6 +47,7 @@ const removeUserSocket = (userId, socketId) => {
   return false;
 };
 
+// sets user online
 const setUserOnline = async (userId) => {
   let connection;
 
@@ -75,6 +78,7 @@ const setUserOnline = async (userId) => {
   }
 };
 
+// sets user offline
 const setUserOffline = async (userId) => {
   let connection;
 
@@ -120,6 +124,7 @@ const setUserOffline = async (userId) => {
   }
 };
 
+// gets user presence
 const getUserPresence = async (userId) => {
   let connection;
 
@@ -163,6 +168,7 @@ const getUserPresence = async (userId) => {
   }
 };
 
+// initializes socket
 export const initializeSocket = (server) => {
   io = new Server(server, {
     cors: {
@@ -240,6 +246,7 @@ export const initializeSocket = (server) => {
     addUserSocket(userId, socket.id);
     socket.join(`user_${userId}`);
 
+    // marks the conversation as read for the current user
     socket.on("chat_seen", async (payload) => {
       const chatId = Number(payload?.chatId);
       const throughId = Number(payload?.throughId);
@@ -279,6 +286,7 @@ export const initializeSocket = (server) => {
       }
     });
 
+    // sends the requested user’s presence to this device
     socket.on("get_user_status", async (payload) => {
       try {
         const targetUserId =
@@ -351,6 +359,7 @@ export const initializeSocket = (server) => {
       socket.leave(`chat_${chatId}`);
     });
 
+    // records that a device received a message
     socket.on("message_delivered", async (payload) => {
       try {
         const messageId =
@@ -375,6 +384,7 @@ export const initializeSocket = (server) => {
       }
     });
 
+    // records that a user read a message
     socket.on("message_seen", async (payload) => {
       try {
         const messageId =
@@ -418,6 +428,7 @@ export const initializeSocket = (server) => {
         isTyping,
       });
     };
+    // broadcasts typing state to the conversation
     socket.on("typing_start", (payload) => updateTyping(payload, true));
     socket.on("typing_stop", (payload) => updateTyping(payload, false));
     socket.on("leave_chat", (payload) => {
@@ -426,6 +437,7 @@ export const initializeSocket = (server) => {
       );
     });
 
+    // cleans up the dropped connection and updates presence
     socket.on("disconnect", async (reason) => {
       console.log(
         `[Socket] User disconnected: ID ${userId}, reason: ${reason}`,
@@ -463,6 +475,7 @@ export const initializeSocket = (server) => {
   return { io, userSockets: onlineUsers };
 };
 
+// returns the active socket server
 export const getIO = () => {
   if (!io) {
     throw new Error("Socket.io has not been initialized!");
@@ -470,6 +483,7 @@ export const getIO = () => {
   return io;
 };
 
+// gets user sockets
 export const getUserSockets = () => onlineUsers;
 
 // notify only current chat members, including devices outside the chat room
@@ -490,6 +504,7 @@ export async function notifyChatListChanged(connection, chatId) {
   }
 }
 
+// checks whether user is online
 export const isUserOnline = (userId) => {
   return onlineUsers.has(Number(userId));
 };

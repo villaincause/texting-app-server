@@ -1,3 +1,4 @@
+// parses profile update
 export function parseProfileUpdate(body, cloudName) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new Error("Invalid profile data.");

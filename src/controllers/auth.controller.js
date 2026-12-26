@@ -15,6 +15,7 @@ const OTP_PURPOSES = Object.freeze({
 
 const PHONE_REGEX = /^\+8801[3-9]\d{8}$/;
 
+// sends json
 function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, {
     "Content-Type": "application/json",
@@ -23,6 +24,7 @@ function sendJson(res, statusCode, payload) {
   res.end(JSON.stringify(payload));
 }
 
+// normalizes phone number
 function normalizePhoneNumber(phoneNumber) {
   return typeof phoneNumber === "string"
     ? phoneNumber.replace(/\s/g, "").trim()
@@ -35,10 +37,12 @@ function isValidOtpPurpose(purpose) {
   return Object.values(OTP_PURPOSES).includes(purpose);
 }
 
+// checks whether the phone number has the expected format
 function isValidPhoneNumber(phoneNumber) {
   return typeof phoneNumber === "string" && PHONE_REGEX.test(phoneNumber);
 }
 
+// finds user by phone number
 async function findUserByPhoneNumber(phoneNumber) {
   const connection = await getConnection();
 
@@ -91,6 +95,7 @@ export async function handleCheckPhone(req, res) {
   }
 }
 
+// sends a one-time code to the requested phone number
 export async function handleSendOtp(req, res) {
   const purpose = req.body?.purpose;
   const phoneNumber = normalizePhoneNumber(req.body?.phoneNumber);
@@ -149,6 +154,7 @@ export async function handleSendOtp(req, res) {
   }
 }
 
+// checks username
 export async function handleCheckUsername(req, res) {
   try {
     const body = req.body || {};
@@ -198,6 +204,7 @@ export async function handleCheckUsername(req, res) {
   }
 }
 
+// verifies the submitted phone code
 export async function handleVerifyOtp(req, res) {
   const purpose = req.body?.purpose;
   const phoneNumber = normalizePhoneNumber(req.body?.phoneNumber);
@@ -246,6 +253,7 @@ export async function handleVerifyOtp(req, res) {
   }
 }
 
+// creates an account after registration validation
 export async function handleRegister(req, res) {
   const {
     username: rawUsername,
@@ -472,6 +480,7 @@ export async function handleRegister(req, res) {
   }
 }
 
+// signs the user in with their password
 export async function handleLogin(req, res) {
   const { identifier, password, otp } = req.body || {};
 

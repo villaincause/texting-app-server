@@ -73,6 +73,7 @@ export const mediaLimits = {
   document: 12 * MiB,
 };
 
+// classifies media
 export function classifyMedia(fileName, mimeType) {
   const extension = fileName.toLowerCase().split(".").pop();
   const mime = mimeType.toLowerCase().split(";")[0];
@@ -92,6 +93,7 @@ export function classifyMedia(fileName, mimeType) {
     : null;
 }
 
+// builds the error for a file that exceeds its size limit
 export function mediaSizeError(kind, size) {
   const label = kind[0].toUpperCase() + kind.slice(1);
   if (!Number.isSafeInteger(size) || size <= 0)

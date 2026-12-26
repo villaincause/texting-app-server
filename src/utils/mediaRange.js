@@ -1,3 +1,4 @@
+// validates the requested byte range for a media response
 export function resolveByteRange(header, length) {
   const match = /^bytes=(\d*)-(\d*)$/i.exec(header);
   if (!match || (!match[1] && !match[2])) return null;

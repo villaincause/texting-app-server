@@ -1,5 +1,6 @@
 import { verifyToken } from "../utils/jwt.js";
 
+// authenticates the request using its access token
 export function authenticateToken(req, res) {
   const authHeader = req.headers["authorization"];
   // Expecting format: "Bearer <TOKEN>"

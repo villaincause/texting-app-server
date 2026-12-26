@@ -7,6 +7,7 @@ import {
   handleLogin,
 } from "../controllers/auth.controller.js";
 
+// routes auth requests to their handlers
 export async function handleAuthRoutes(req, res) {
   if (req.url === "/api/auth/check-phone" && req.method === "POST") {
     await handleCheckPhone(req, res);

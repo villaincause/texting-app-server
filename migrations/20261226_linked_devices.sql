@@ -1,3 +1,4 @@
+-- adds linked device sessions and ties them to registered devices
 CREATE TABLE LINKED_DEVICE (
     LINK_ID       VARCHAR2(36) PRIMARY KEY,
     USER_ID       NUMBER NOT NULL REFERENCES USERS(USER_ID) ON DELETE CASCADE,

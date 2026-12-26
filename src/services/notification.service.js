@@ -10,6 +10,7 @@ const scheduleNotification = createTaskLimiter(3, 500);
 const scheduleGroupDelivery = createTaskLimiter(2);
 const schedulePush = createTaskLimiter(4, 500);
 
+// shortens text to fit a notification
 function fitNotificationText(value, limit) {
   let bytes = 0;
   let text = "";
@@ -21,6 +22,7 @@ function fitNotificationText(value, limit) {
   return text || null;
 }
 
+// saves group notifications
 export async function saveGroupNotifications(
   conn,
   {
@@ -83,6 +85,7 @@ export async function saveGroupNotifications(
   }));
 }
 
+// dispatches group notifications
 export function dispatchGroupNotifications(notifications) {
   for (const notification of notifications) {
     scheduleGroupDelivery(async () => {
@@ -98,6 +101,7 @@ export function dispatchGroupNotifications(notifications) {
   }
 }
 
+// checks whether chat is muted
 async function isChatMuted(conn, userId, chatId) {
   if (!chatId) return false;
   const result = await conn.execute(
@@ -118,6 +122,7 @@ async function isChatMuted(conn, userId, chatId) {
   return new Date(mutedUntil) > new Date();
 }
 
+// sends expo push to device
 async function sendExpoPushToDevice(device, payload) {
   const { token } = device;
   try {
@@ -153,6 +158,7 @@ async function sendExpoPushToDevice(device, payload) {
   }
 }
 
+// sends expo push notifications
 async function sendExpoPushNotifications(devices, payload) {
   const validDevices = devices.filter(
     ({ token }) =>
@@ -195,6 +201,7 @@ async function sendExpoPushNotifications(devices, payload) {
   }
 }
 
+// creates and sends a notification
 export const createAndSendNotification = (
   io,
   userSockets,
@@ -265,6 +272,7 @@ export const createAndSendNotification = (
     }
   });
 
+// delivers notification
 async function deliverNotification(
   conn,
   notificationPayload,

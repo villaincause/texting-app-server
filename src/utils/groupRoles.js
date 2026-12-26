@@ -1,5 +1,6 @@
 import oracledb from "oracledb";
 
+// builds the filter for eligible group members
 export function audienceFilter(type, postId, userId = ":userId") {
   const match = `audience.POST_TYPE = '${type}' AND audience.POST_ID = ${postId}`;
   return `(NOT EXISTS (SELECT 1 FROM GROUP_POST_AUDIENCE audience WHERE ${match})
@@ -14,6 +15,7 @@ export class GroupRoleError extends Error {
   }
 }
 
+// resolves audience
 export async function resolveAudience(connection, chatId, userId, roleId) {
   if (roleId == null) return null;
   if (!Number.isSafeInteger(roleId) || roleId < 1) {
@@ -56,6 +58,7 @@ export async function saveAudience(
   );
 }
 
+// looks up the selected recipients of a group post
 export async function loadAudience(connection, postType, postId, chatId) {
   const { rows } = await connection.execute(
     `SELECT cm.USER_ID
@@ -71,6 +74,7 @@ export async function loadAudience(connection, postType, postId, chatId) {
     : null;
 }
 
+// builds the socket room name for a group post
 export function postRoom(io, chatId, recipients) {
   if (recipients?.length === 0) return { emit() {} };
   return io.to(
@@ -78,6 +82,7 @@ export function postRoom(io, chatId, recipients) {
   );
 }
 
+// returns role error
 export function respondRoleError(res, error) {
   if (!(error instanceof GroupRoleError)) return false;
   res.writeHead(error.status, { "Content-Type": "application/json" });

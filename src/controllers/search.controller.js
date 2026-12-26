@@ -7,6 +7,7 @@ import { visiblePhoneSql } from "../utils/phonePrivacy.js";
  * GET /api/search?q=query
  * Unified search for Contacts, Direct Chats, and Groups
  */
+// searches across the user’s available records
 export const searchAll = async (req, res, userId) => {
   let connection;
   try {

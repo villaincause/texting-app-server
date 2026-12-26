@@ -258,6 +258,7 @@ export async function handleGetNotices(req, res, chatId) {
   }
 }
 
+// creates notice
 export async function handleCreateNotice(req, res, chatId) {
   const userId = req.user?.userId || req.userId;
   const { title, content, attachments, roleId } = req.body || {};
@@ -479,6 +480,7 @@ export async function handleGetAssignments(req, res, chatId) {
   }
 }
 
+// creates assignment
 export async function handleCreateAssignment(
   req,
   res,
@@ -778,6 +780,7 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
   }
 }
 
+// gets assignment submissions
 export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
   const userId = req.user?.userId || req.userId;
   let connection;

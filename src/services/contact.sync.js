@@ -6,6 +6,7 @@ const normalizePhoneNumber = (number) => {
   return number.replace(/[^\d+]/g, "");
 };
 
+// syncs device contacts
 export const syncDeviceContacts = async (userToken, apiBaseUrl) => {
   try {
     // 1. Request Permission

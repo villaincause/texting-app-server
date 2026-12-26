@@ -13,11 +13,13 @@ import {
   setChatMute,
 } from "../controllers/notification.controller.js";
 
+// sends response
 const sendResponse = (res, statusCode, data) => {
   res.writeHead(statusCode, { "Content-Type": "application/json" });
   res.end(JSON.stringify(data));
 };
 
+// routes notification requests to their handlers
 export const handleNotificationRoutes = async (req, res, userId) => {
   const parsedUrl = new URL(
     req.url,

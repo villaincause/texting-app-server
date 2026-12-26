@@ -12,6 +12,7 @@ const announcementMembership = `
     WHERE cm.CHAT_ID = NOTIFICATION.CHAT_ID AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
   ))`;
 
+// sends response
 const sendResponse = (res, statusCode, data) => {
   res.writeHead(statusCode, { "Content-Type": "application/json" });
   res.end(JSON.stringify(data));
@@ -120,6 +121,7 @@ export const getUserNotifications = async (req, res, userId) => {
   }
 };
 
+// gets unread counts
 export async function getUnreadCounts(req, res, userId) {
   let conn;
   try {
@@ -156,6 +158,7 @@ export async function getUnreadCounts(req, res, userId) {
   }
 }
 
+// marks notification read
 export async function markNotificationRead(req, res, userId, notificationId) {
   if (!Number.isSafeInteger(notificationId) || notificationId <= 0) {
     return sendResponse(res, 400, { error: "Invalid notification ID." });

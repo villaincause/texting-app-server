@@ -11,6 +11,7 @@ async function execute(sql, binds = {}, options = {}) {
   }
 }
 
+// starts assignment reminder scheduler
 export const startAssignmentReminderScheduler = (io, userSockets) => {
   let running = false;
   return setInterval(

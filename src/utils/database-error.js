@@ -1,3 +1,4 @@
+// marks database error
 export function markDatabaseError(response, error) {
   // only tag errors from the database driver or connection pool
   if (
