@@ -2,6 +2,11 @@ import { Server } from "socket.io";
 import oracledb from "oracledb";
 import { verifyToken } from "../utils/jwt.js";
 import {
+  authorizeDeviceSession,
+  resolveDeviceSession,
+  linkedDeviceRoom,
+} from "../services/linkedDevices.js";
+import {
   markChatSeen,
   markMessageDelivered,
   markMessageSeen,
@@ -184,10 +189,50 @@ export const initializeSocket = (server) => {
     }
 
     socket.user = decoded;
+    socket.deviceSession = {
+      id: resolveDeviceSession(decoded, token).id,
+      token,
+    };
     next();
   });
 
   io.on("connection", async (socket) => {
+    const { exp } = socket.user;
+    const { id: linkedDeviceId, token } = socket.deviceSession;
+    if (linkedDeviceId) {
+      // join before checking so unlinking also catches a socket starting up
+      socket.join(linkedDeviceRoom(linkedDeviceId));
+      const validation = authorizeDeviceSession(
+        socket.user,
+        token,
+        socket.request,
+      ).catch((error) => {
+        console.error("Could not validate linked socket:", error);
+        return false;
+      });
+      socket.use((_, next) => {
+        validation.then((active) => {
+          if (active && socket.connected) next();
+        });
+      });
+      if (
+        !(await validation) ||
+        !socket.connected ||
+        exp * 1000 <= Date.now()
+      ) {
+        socket.emit("device-session-ended");
+        socket.disconnect(true);
+        return;
+      }
+      const expiry = setTimeout(
+        () => {
+          socket.emit("device-session-ended");
+          socket.disconnect(true);
+        },
+        exp * 1000 - Date.now(),
+      );
+      socket.once("disconnect", () => clearTimeout(expiry));
+    }
     const userId = Number(socket.user.userId);
     console.log(`[Socket] User connected: ID ${userId} (Socket: ${socket.id})`);
 
@@ -233,18 +278,6 @@ export const initializeSocket = (server) => {
         }
       }
     });
-
-    if (!alreadyOnline) {
-      await setUserOnline(userId);
-
-      io.emit("user_status", {
-        userId,
-        status: "ONLINE",
-        lastSeen: null,
-      });
-
-      console.log(`[Socket] User ${userId} is now ONLINE`);
-    }
 
     socket.on("get_user_status", async (payload) => {
       try {
@@ -414,6 +447,17 @@ export const initializeSocket = (server) => {
           : new Date().toISOString(),
       });
     });
+    if (!alreadyOnline) {
+      await setUserOnline(userId);
+
+      io.emit("user_status", {
+        userId,
+        status: "ONLINE",
+        lastSeen: null,
+      });
+
+      console.log(`[Socket] User ${userId} is now ONLINE`);
+    }
   });
 
   return { io, userSockets: onlineUsers };

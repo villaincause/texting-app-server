@@ -3,7 +3,7 @@ import { verifyToken } from "../utils/jwt.js";
 export function authenticateToken(req, res) {
   const authHeader = req.headers["authorization"];
   // Expecting format: "Bearer <TOKEN>"
-  const token = authHeader && authHeader.split(" ")[1];
+  const token = authHeader?.match(/^Bearer ([^\s]+)$/i)?.[1];
 
   if (!token) {
     res.writeHead(401);

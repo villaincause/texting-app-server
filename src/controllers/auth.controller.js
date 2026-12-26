@@ -3,7 +3,7 @@ import bcrypt from "bcrypt";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { generateOTP, verifyOTP } from "../services/otp.service.js";
-import { generateToken } from "../utils/jwt.js";
+import { createDeviceSession } from "../services/linkedDevices.js";
 import { config } from "../config/env.js";
 
 // Constants
@@ -392,26 +392,32 @@ export async function handleRegister(req, res) {
       RETURNING USER_ID INTO :userId
     `;
 
-    const result = await connection.execute(insertSql, {
-      username,
-      email: email || null,
-      phoneNumber,
-      passwordHash,
-      fullName: fullName || null,
-      profilePicture: profilePicture || null,
-      userId: {
-        dir: oracledb.BIND_OUT,
-        type: oracledb.NUMBER,
+    const result = await connection.execute(
+      insertSql,
+      {
+        username,
+        email: email || null,
+        phoneNumber,
+        passwordHash,
+        fullName: fullName || null,
+        profilePicture: profilePicture || null,
+        userId: {
+          dir: oracledb.BIND_OUT,
+          type: oracledb.NUMBER,
+        },
       },
-    });
+      { autoCommit: false },
+    );
 
     const newUserId = result.outBinds.userId[0];
 
     // Generate authentication token
-    const token = generateToken({
-      userId: newUserId,
+    const token = await createDeviceSession(
+      connection,
+      req,
+      newUserId,
       username,
-    });
+    );
 
     // Update last seen
     await connection.execute(
@@ -423,6 +429,7 @@ export async function handleRegister(req, res) {
       {
         userId: newUserId,
       },
+      { autoCommit: false },
     );
 
     await connection.commit();
@@ -538,10 +545,12 @@ export async function handleLogin(req, res) {
       });
     }
 
-    const token = generateToken({
-      userId: user.USER_ID,
-      username: user.USERNAME,
-    });
+    const token = await createDeviceSession(
+      connection,
+      req,
+      user.USER_ID,
+      user.USERNAME,
+    );
 
     await connection.execute(
       `
@@ -552,6 +561,7 @@ export async function handleLogin(req, res) {
       {
         userId: user.USER_ID,
       },
+      { autoCommit: false },
     );
 
     await connection.commit();

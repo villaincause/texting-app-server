@@ -36,6 +36,15 @@ export async function handleUserRoutes(req, res) {
       pathname,
     )
   ) {
+    if (user.linkedDeviceId) {
+      res.writeHead(403);
+      res.end(
+        JSON.stringify({
+          error: "Sign in with your phone number to change it.",
+        }),
+      );
+      return true;
+    }
     await handlePhoneChange(req, res, pathname.endsWith("/verify"));
     return true;
   }

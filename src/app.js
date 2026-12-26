@@ -1,7 +1,9 @@
 import { markDatabaseError } from "./utils/database-error.js";
 import http from "http";
 import oracledb from "oracledb";
-import jwt from "jsonwebtoken";
+import { verifyToken } from "./utils/jwt.js";
+import { authorizeDeviceSession } from "./services/linkedDevices.js";
+import { handleLinkedDeviceRoutes } from "./routes/linkedDevice.routes.js";
 import { config } from "./config/env.js";
 import { initializeDatabase, closeDatabase } from "./config/database.js";
 import { parseJsonBody } from "./utils/body.parser.js";
@@ -45,15 +47,17 @@ const requestHandler = async (req, res) => {
 
   try {
     // Extract authenticated userId from Bearer JWT token if present
-    const authHeader = req.headers["authorization"];
-    if (authHeader && authHeader.startsWith("Bearer ")) {
-      const token = authHeader.split(" ")[1];
-      try {
-        const decoded = jwt.verify(token, config.JWT_SECRET);
-        req.userId = decoded.userId || decoded.id;
-      } catch (jwtErr) {
-        // Token verification issues can be handled inside specific route handlers or middleware
+    const token = req.headers.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
+    const decoded = token && verifyToken(token);
+    if (decoded) {
+      req.linkedDeviceId = await authorizeDeviceSession(decoded, token, req);
+      if (!req.linkedDeviceId) {
+        res.writeHead(401);
+        return res.end(
+          JSON.stringify({ error: "Linked device session has ended." }),
+        );
       }
+      req.userId = decoded.userId || decoded.id;
     }
 
     // Parse JSON bodies centrally.
@@ -82,6 +86,7 @@ const requestHandler = async (req, res) => {
 
     // Route Modules Dispatcher
     if (req.url.startsWith("/api/auth")) {
+      if (await handleLinkedDeviceRoutes(req, res, io)) return;
       const handled = await handleAuthRoutes(req, res);
       if (handled) return;
     }

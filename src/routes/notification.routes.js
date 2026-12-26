@@ -1,3 +1,9 @@
+import { getConnection } from "../config/database.js";
+import {
+  getNotificationMute,
+  setNotificationMute,
+  validMuteDuration,
+} from "../services/notificationMute.js";
 import {
   getChatMuteStatus,
   getUnreadCounts,
@@ -22,6 +28,31 @@ export const handleNotificationRoutes = async (req, res, userId) => {
 
   if (!userId) {
     sendResponse(res, 401, { error: "Unauthorized: Authentication required" });
+    return true;
+  }
+
+  if (
+    pathname === "/api/notifications/mute-all" &&
+    ["GET", "PUT"].includes(method)
+  ) {
+    const minutes = body?.minutes;
+    if (method === "PUT" && !validMuteDuration(minutes)) {
+      sendResponse(res, 400, {
+        error: "Choose 15 minutes, 16 minutes, or 24 hours.",
+      });
+      return true;
+    }
+    const connection = await getConnection();
+    try {
+      if (method === "PUT")
+        await setNotificationMute(connection, userId, minutes);
+      res.setHeader("Cache-Control", "no-store");
+      sendResponse(res, 200, {
+        mutedUntil: await getNotificationMute(connection, userId),
+      });
+    } finally {
+      await connection.close();
+    }
     return true;
   }
 

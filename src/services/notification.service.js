@@ -1,3 +1,4 @@
+import { isAccountMuted } from "./notificationMute.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { config } from "../config/env.js";
@@ -272,7 +273,9 @@ async function deliverNotification(
   senderProfilePicture,
 ) {
   const { userId, chatId, type } = notificationPayload;
-  const muted = chatId ? await isChatMuted(conn, userId, chatId) : false;
+  const muted =
+    (await isAccountMuted(conn, userId)) ||
+    (chatId ? await isChatMuted(conn, userId, chatId) : false);
   // muted chats still refresh the inbox and badge without interrupting the user
   const livePayload = muted
     ? { ...notificationPayload, silent: true }
@@ -303,6 +306,10 @@ async function deliverNotification(
               MAX(CASE WHEN LOWER(TRIM(DEVICE_TYPE)) = 'android' THEN 1 ELSE 0 END) AS IS_ANDROID
        FROM USER_DEVICE
        WHERE USER_ID = :userId AND FCM_TOKEN IS NOT NULL
+         AND (LINK_ID IS NULL OR EXISTS (
+           SELECT 1 FROM LINKED_DEVICE d WHERE d.LINK_ID = USER_DEVICE.LINK_ID
+             AND d.EXPIRES_AT > SYSTIMESTAMP AND d.REVOKED_AT IS NULL
+         ))
        GROUP BY FCM_TOKEN`,
     { userId: Number(userId) },
   );

@@ -120,6 +120,11 @@ export async function handleChatRoutes(req, res) {
     return true;
   }
 
+  if (pathname === "/api/chats/starred" && req.method === "GET") {
+    await handleGetStarredMessages(req, res);
+    return true;
+  }
+
   // GET /api/chats/:chatId/starred (Paginated 10 starred messages)
   const starredMatch = pathname.match(/^\/api\/chats\/([^\/]+)\/starred\/?$/);
   if (starredMatch && req.method === "GET") {

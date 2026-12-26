@@ -919,9 +919,10 @@ export async function handleGetStarredMessages(req, res, chatId) {
     const fetchLimit = limit + 1;
     const binds = {
       userId: Number(userId),
-      chatId: Number(chatId),
       fetchLimit,
     };
+
+    if (chatId != null) binds.chatId = Number(chatId);
 
     let cursorClause = "";
     if (beforeStarId) {
@@ -950,7 +951,10 @@ export async function handleGetStarredMessages(req, res, chatId) {
       JOIN MESSAGE m ON sm.MESSAGE_ID = m.MESSAGE_ID
       JOIN USERS u ON m.SENDER_ID = u.USER_ID
       WHERE sm.USER_ID = :userId
-        AND sm.CHAT_ID = :chatId
+        ${chatId == null ? "" : "AND sm.CHAT_ID = :chatId"}
+        AND NOT EXISTS (
+          SELECT 1 FROM MESSAGE_DELETE md WHERE md.MESSAGE_ID = m.MESSAGE_ID AND md.USER_ID = :userId
+        )
         AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")}
         AND NVL(m.DELETED_FOR_ALL, 'N') = 'N'
         AND EXISTS (

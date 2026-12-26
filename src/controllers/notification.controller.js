@@ -20,6 +20,7 @@ const sendResponse = (res, statusCode, data) => {
 // Save or refresh Expo Push Token in USER_DEVICE
 export const registerPushToken = async (req, res, body, userId) => {
   const { pushToken, deviceName = null, deviceType = null } = body || {};
+  const linkId = req.linkedDeviceId ?? null;
 
   if (!pushToken) {
     return sendResponse(res, 400, { error: "pushToken is required" });
@@ -40,16 +41,17 @@ export const registerPushToken = async (req, res, body, userId) => {
          SET USER_ID = :userId,
              DEVICE_NAME = COALESCE(:deviceName, DEVICE_NAME),
              DEVICE_TYPE = COALESCE(:deviceType, DEVICE_TYPE),
+             LINK_ID = :linkId,
              LAST_LOGIN = CURRENT_TIMESTAMP
          WHERE FCM_TOKEN = :pushToken`,
-        { userId: Number(userId), deviceName, deviceType, pushToken },
+        { userId: Number(userId), deviceName, deviceType, pushToken, linkId },
         { autoCommit: true },
       );
     } else {
       await conn.execute(
-        `INSERT INTO USER_DEVICE (USER_ID, DEVICE_NAME, DEVICE_TYPE, FCM_TOKEN, LAST_LOGIN)
-         VALUES (:userId, :deviceName, :deviceType, :pushToken, CURRENT_TIMESTAMP)`,
-        { userId: Number(userId), deviceName, deviceType, pushToken },
+        `INSERT INTO USER_DEVICE (USER_ID, DEVICE_NAME, DEVICE_TYPE, FCM_TOKEN, LAST_LOGIN, LINK_ID)
+         VALUES (:userId, :deviceName, :deviceType, :pushToken, CURRENT_TIMESTAMP, :linkId)`,
+        { userId: Number(userId), deviceName, deviceType, pushToken, linkId },
         { autoCommit: true },
       );
     }
