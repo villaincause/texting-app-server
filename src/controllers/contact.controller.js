@@ -104,7 +104,10 @@ export async function handleSyncContacts(req, res) {
   const userId = req.user?.userId;
   const { phoneNumbers, completeAddressBook } = req.body || {};
 
-  if (!Array.isArray(phoneNumbers) || (phoneNumbers.length === 0 && completeAddressBook !== true)) {
+  if (
+    !Array.isArray(phoneNumbers) ||
+    (phoneNumbers.length === 0 && completeAddressBook !== true)
+  ) {
     if (!res.headersSent) {
       res.writeHead(400, { "Content-Type": "application/json" });
       return res.end(
@@ -130,7 +133,10 @@ export async function handleSyncContacts(req, res) {
       const variants = getPhoneVariants(item.phoneNumber);
 
       for (const variant of variants) {
-        if (!variantToName.has(variant) || (savedName && savedName !== "Unknown")) {
+        if (
+          !variantToName.has(variant) ||
+          (savedName && savedName !== "Unknown")
+        ) {
           variantToName.set(variant, savedName);
         }
       }
@@ -148,7 +154,9 @@ export async function handleSyncContacts(req, res) {
     if (variantToName.size === 0) {
       await connection.commit();
       res.writeHead(200, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ message: "Sync complete", syncedCount: 0 }));
+      return res.end(
+        JSON.stringify({ message: "Sync complete", syncedCount: 0 }),
+      );
     }
 
     // Fetch all other registered users and match in memory using canonical phone variants
@@ -164,7 +172,10 @@ export async function handleSyncContacts(req, res) {
       for (const v of dbVariants) {
         if (variantToName.has(v)) {
           const candidateName = variantToName.get(v);
-          matchedUsers.set(row.USER_ID, { savedName: candidateName, matchedPhone: row.PHONE_NUMBER });
+          matchedUsers.set(row.USER_ID, {
+            savedName: candidateName,
+            matchedPhone: row.PHONE_NUMBER,
+          });
           break;
         }
       }

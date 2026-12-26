@@ -1,116 +1,252 @@
-# Texting App Server
+<p align="center">
+  <img src="assets/texting-logo.png" width="148" alt="Texting logo">
+</p>
 
-A Node.js backend for a mobile-first messaging platform with real-time communication, user management, contact syncing, media uploads, and group-based workflows.
+<h1 align="center">Texting App Server</h1>
 
-This project powers the server-side APIs behind a texting application, handling authentication, chat messaging, notifications, media storage, and assignment-related collaboration features.
+<p align="center">The REST API and Socket.IO server for Texting, a messaging app for classes, study groups, clubs, and small teams.</p>
 
-## Features
+<p align="center">
+  <a href="#local-setup">Setup</a> ·
+  <a href="#http-api">HTTP API</a> ·
+  <a href="#socketio">Socket.IO</a> ·
+  <a href="#deployment-and-operations">Deployment</a> ·
+  <a href="https://github.com/nekokaito/texting-app-client">Client repository</a>
+</p>
 
-- Phone-based registration and login flow
-- OTP verification with JWT authentication
-- User lookup, profile management, and username validation
-- Contact management and searchable user directory
-- One-to-one chat and message retrieval
-- Group chat creation and member management
-- Assignment creation and submission flows for group contexts
-- Push-like notifications and reminder scheduling
-- Media upload support with Cloudinary
-- Real-time updates through Socket.IO
-- Oracle database integration for persistent storage
+## What the server handles
 
-## Tech Stack
+- Phone-based registration and sign-in, profile and phone privacy settings, contact sync, blocking, and revocable device sessions.
+- Direct and group chats with replies, mentions, forwarding, edits, deletion, starred messages, shared resources, and chat wallpapers.
+- Group administration, custom roles, and audience selection for messages, notices, and assignments.
+- Assignment submissions, submission review, locking, due-date reminders, and an announcements inbox.
+- Media uploads and byte-range streaming, live chat and presence events, unread counts, Expo push notifications, and chat or account mute settings.
 
-- Node.js
-- JavaScript (ES Modules)
-- Oracle DB
-- Socket.IO
-- JWT + bcrypt
-- Cloudinary
-- Firebase Admin
-- Custom HTTP server architecture (no Express dependency)
+## Architecture
 
-## Project Structure
+| Component | Responsibility |
+| --- | --- |
+| [`src/app.js`](src/app.js) | Node.js HTTP entry point. Parses JSON, dispatches routes, attaches Socket.IO to the same listener, and starts the reminder scheduler after Oracle initializes. |
+| [`src/routes/`](src/routes/) and [`src/controllers/`](src/controllers/) | HTTP method and path matching, request validation, access checks, and feature logic. |
+| [`src/config/database.js`](src/config/database.js) and [`schema.sql`](schema.sql) | Oracle connection pool and relational schema. Accounts, chat membership, messages, device sessions, coursework, and notifications are stored in Oracle. |
+| [`src/socket/`](src/socket/) and [`src/services/`](src/services/) | Socket.IO rooms and presence, device sessions, OTPs, notification delivery, message status, and reminder scheduling. |
+| [`src/config/cloudinary.js`](src/config/cloudinary.js) and [`src/utils/mediaPolicy.js`](src/utils/mediaPolicy.js) | Cloudinary configuration and the attachment format and size policy. Busboy parses multipart uploads. |
 
-```text
-texting-app-server/
-├── src/
-│   ├── app.js
-│   ├── config/
-│   ├── controllers/
-│   ├── middleware/
-│   ├── routes/
-│   ├── services/
-│   ├── socket/
-│   └── utils/
-├── schema.sql
-├── package.json
-├── package-lock.json
-├── test-socket.js
-├── .gitignore
-└── README.md
-```
+The server uses JavaScript ES modules and Node's built-in HTTP server. Passwords are hashed with bcrypt. JWTs expire after seven days and are tied to Oracle-backed device sessions. The server uses AES-256-GCM to encrypt stored message text and message attachment URLs, and decrypts those values when serving authorized requests. Legacy plaintext values remain readable.
 
-## API Overview
+## Local setup
 
-The server exposes endpoints under the `/api` namespace, including:
-
-- `/api/auth/*` for registration, login, OTP, and validation
-- `/api/user*` and `/api/users*` for user-related operations
-- `/api/contacts*` for managing contacts
-- `/api/chats*` for chat conversations
-- `/api/messages*` for sending and retrieving messages
-- `/api/groups*` and `/api/assignments*` for group and assignment workflows
-- `/api/notifications*` for notifications
-- `/api/media*` for uploads and media handling
-- `/api/search*` for search and lookups
-
-## Environment Variables
-
-Set the following environment variables before running the server:
+Use Node.js 24 or newer and npm. You'll also need an Oracle database with a dedicated schema user, a Cloudinary account for media, and BulkSMSBD credentials for SMS verification.
 
 ```bash
-PORT=5000
+git clone https://github.com/villaincause/texting-app-server.git
+cd texting-app-server
+npm ci
+```
+
+1. Initialize Oracle using the instructions below.
+2. Create an `.env` file in the repository root using the configuration example.
+3. Run `npm run dev` and request `/api/health` to confirm the server is listening.
+
+```bash
+curl -i http://localhost:5000/api/health
+```
+
+Set `EXPO_PUBLIC_API_URL=http://YOUR_SERVER_IP:5000` in the frontend environment. Use your computer's LAN IP when testing from a physical device on the same network. Set this variable to the server's HTTPS origin in a deployed client. The client builds its own API paths from the origin.
+
+### Oracle schema and migrations
+
+**Fresh database.** Run [`schema.sql`](schema.sql) once, connected as the application schema owner. If you use SQL*Plus, put `COMMIT;` and the following `ALTER TABLE LINKED_DEVICE` on separate lines in your working copy of the script before executing it. The snapshot includes the changes in the migration list below.
+
+**Existing database.** Check the schema against the migrations and apply only missing changes in the order shown. Apply them before starting the updated server. These scripts contain direct Oracle DDL, and the server has no automatic migration runner.
+
+| Migration | Schema change |
+| --- | --- |
+| [`20261218_profile_settings.sql`](migrations/20261218_profile_settings.sql) | Profile settings and matched contact phone numbers |
+| [`20261222_attachment_metadata.sql`](migrations/20261222_attachment_metadata.sql) | Attachment dimensions and duration |
+| [`20261222_message_client_id.sql`](migrations/20261222_message_client_id.sql) | Client message IDs and the deduplication index |
+| [`20261226_group_profile_picture.sql`](migrations/20261226_group_profile_picture.sql) | Group avatars |
+| [`20261226_group_roles.sql`](migrations/20261226_group_roles.sql) | Custom group roles and post audiences |
+| [`20261226_linked_devices.sql`](migrations/20261226_linked_devices.sql) | Linked-device records and push-token associations |
+| [`20261226_notification_notice_id.sql`](migrations/20261226_notification_notice_id.sql) | Notification-to-notice references |
+| [`20261227_device_sessions_and_notification_mute.sql`](migrations/20261227_device_sessions_and_notification_mute.sql) | Session revocation, device details, and account-wide notification mute |
+
+### Environment variables
+
+```dotenv
 NODE_ENV=development
-DB_USER=your_db_user
-DB_PASSWORD=your_db_password
-DB_CONNECT_STRING=your_oracle_connect_string
-JWT_SECRET=your_jwt_secret
-BULKSMSBD_API_KEY=your_sms_api_key
-BULKSMSBD_SENDER_ID=your_sms_sender_id
-CLOUDINARY_CLOUD_NAME=your_cloud_name
-CLOUDINARY_API_KEY=your_cloudinary_api_key
-CLOUDINARY_API_SECRET=your_cloudinary_api_secret
+PORT=5000
+DB_USER=texting
+DB_PASSWORD=replace_me
+DB_CONNECT_STRING=localhost:1521/your_service_name
+JWT_SECRET=replace_with_a_random_secret
+CHAT_ENCRYPTION_KEY=replace_with_64_hex_characters
+BULKSMSBD_API_KEY=replace_me
+BULKSMSBD_SENDER_ID=replace_me
+CLOUDINARY_CLOUD_NAME=replace_me
+CLOUDINARY_API_KEY=replace_me
+CLOUDINARY_API_SECRET=replace_me
 ```
 
-## Getting Started
+| Variable | Use |
+| --- | --- |
+| `NODE_ENV` | Defaults to `development`. Set to `production` on a deployment. Registration, sign-in, and phone-change verification use BulkSMSBD in either environment. |
+| `PORT` | HTTP and Socket.IO listener port. Defaults to `5000`. |
+| `DB_USER`, `DB_PASSWORD`, `DB_CONNECT_STRING` | Oracle credentials and service connect string. Required to initialize the pool. |
+| `JWT_SECRET` | JWT signing secret. Set a unique value for each environment. |
+| `CHAT_ENCRYPTION_KEY` | 32-byte encryption key encoded as 64 hex characters. Preserve the key alongside protected database backups so stored ciphertext remains readable after a restore. |
+| `BULKSMSBD_API_KEY`, `BULKSMSBD_SENDER_ID` | BulkSMSBD credentials for SMS one-time codes. |
+| `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Cloudinary credentials for media operations. |
 
-1. Install dependencies:
+Run the following command twice and use a separate output for each of `JWT_SECRET` and `CHAT_ENCRYPTION_KEY`.
 
 ```bash
-npm install
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 ```
 
-2. Configure the required environment variables.
+## HTTP API
 
-3. Start the development server:
+Use `Authorization: Bearer <token>` for authenticated requests and `Content-Type: application/json` for JSON bodies. Health, account checks, OTP, registration, and login are public. Linked-device operations require a session. Paths use `:name` for a route parameter.
+
+### Authentication, accounts, and contacts
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/health` | Check HTTP availability after pool initialization. The handler does not run a database query. |
+| POST | `/api/auth/check-phone` | Check whether a phone number already has an account. |
+| POST | `/api/auth/check-username` | Validate username availability. |
+| POST | `/api/auth/send-otp` | Send an SMS code for `LOGIN` or `REGISTRATION`. |
+| POST | `/api/auth/verify-otp` | Verify and consume an SMS code. |
+| POST | `/api/auth/register` | Register using `username`, `phoneNumber`, `password`, and `otp`. Returns a token and user. |
+| POST | `/api/auth/login` | Sign in using `identifier`, `password`, and `otp`. Returns a token and user. |
+| GET | `/api/auth/linked-devices` | List active sessions and identify the current session. |
+| DELETE | `/api/auth/linked-devices`, `/api/auth/linked-devices/:id` | Revoke the current session or a selected device session. |
+| GET, PUT | `/api/user/profile` | Read or update the signed-in user's profile. |
+| POST | `/api/user/profile/phone/send`, `/api/user/profile/phone/verify` | Send or verify a phone-change code. |
+| GET | `/api/users`, `/api/user/:id` | List users or look up a user. |
+| POST | `/api/user/:id/block` | Manage a blocked user. |
+| GET | `/api/contacts` | List synced contacts. |
+| POST | `/api/contacts/sync` | Match `phoneNumbers` against registered users. |
+| GET | `/api/search?q=keyword` | Search contacts, direct chats, and groups available to the caller. |
+
+Send an OTP for the account's Bangladesh phone number, then pass the code as a string directly to registration or login. Codes expire after five minutes. Calling `verify-otp` consumes the submitted code, so the next registration or login attempt requires a fresh code.
+
+### Chats and messages
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET, POST | `/api/chats` | List chats or open a direct chat with `recipientId`. |
+| GET | `/api/chats/starred`, `/api/chats/:chatId/starred` | List starred messages across chats or within one chat. |
+| GET | `/api/chats/:chatId/shared-resources` | List shared media, links, and documents. |
+| PUT, PATCH, POST | `/api/chats/:chatId/wallpaper` | Update a chat wallpaper. |
+| POST | `/api/messages` | Persist and broadcast a message. |
+| GET | `/api/messages/:chatId` | Read message history or catch up after reconnecting. |
+| PATCH, DELETE | `/api/messages/:messageId` | Edit a message or delete it for oneself or everyone, subject to permissions. |
+| POST | `/api/messages/:messageId/star` | Toggle a starred message. |
+
+Chat lists accept `limit`, `offset`, `search`, `chatId`, and `category` (`all`, `unread`, or `groups`). Message history supports `limit`, `offset`, `beforeId`, and `afterId`. Use `afterId` with `sync=1` to fetch newer messages in ascending order. Use `clientIds=1` to include client-generated message IDs. Reuse the same `clientMessageId` on send retries so the server can deduplicate the message for the same chat and sender.
 
 ```bash
-npm run dev
+curl -X POST http://localhost:5000/api/messages \
+  -H "Authorization: Bearer YOUR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"chatId":42,"messageText":"See you at the study session.","clientMessageId":"demo-42-1"}'
 ```
 
-4. Production mode:
+### Groups, notices, and assignments
 
-```bash
-npm start
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/groups` | Create a group. |
+| PATCH | `/api/chats/:chatId/group` | Update group profile fields. |
+| GET, POST | `/api/chats/:chatId/members` | List or add members. |
+| PATCH, DELETE | `/api/chats/:chatId/members/:userId` | Update membership or remove a member. |
+| POST, DELETE | `/api/chats/:chatId/leave` | Leave a group. `DELETE /api/chats/:chatId/members/me` also works. |
+| GET, POST | `/api/chats/:chatId/roles` | List or create custom roles. |
+| PATCH | `/api/chats/:chatId/roles/:roleId` | Edit a custom role. |
+| PATCH | `/api/chats/:chatId/roles/members/:userId` | Set or clear a member's custom role. |
+| GET, POST | `/api/chats/:chatId/notices` | List visible notices or publish one. |
+| GET, POST | `/api/chats/:chatId/assignments` | List visible assignments or create one. |
+| POST | `/api/assignments/:assignmentId/submit` | Submit work for an assignment. |
+| GET | `/api/assignments/:assignmentId/submissions` | Review submissions with the required group permissions. |
+| PATCH | `/api/assignments/:assignmentId/lock` | Change the assignment's lock state. |
+
+`POST /api/groups/:chatId/members` and `POST /api/groups/:chatId/assignments` also exist and use the group controller. The chat-scoped endpoints integrate with the group timeline and audience selection. Group owner, admin, and member permissions govern management actions. Custom roles can determine which members receive selected messages, notices, and assignments.
+
+### Media
+
+| Method | Path | Request |
+| --- | --- | --- |
+| POST | `/api/media/attachments` | Bearer token and one `multipart/form-data` part named `file`. Returns Cloudinary metadata with HTTP 201. |
+| POST | `/api/media/profile-picture` | JSON with base64 `image` and `mimeType`. Supports JPEG, PNG, and WebP up to 5 MiB. |
+| GET | `/api/media/file`, `/api/media/download`, `/api/media/proxy` | URL-encoded `url` and optional `name`. Streams eligible URLs from the configured Cloudinary account and supports HTTP byte ranges. |
+
+Attachment limits are **5 MiB** for images, **25 MiB** for video, and **12 MiB** each for audio and documents. The server checks the filename extension and MIME type, stages uploads in the system temporary directory, and allows one active attachment upload per user per process. The upload endpoint returns asset metadata. To send the asset as a message, pass its `secure_url` as an attachment's `url` in `POST /api/messages`.
+
+### Notifications
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/notifications/register-token` | Store the device's Expo `pushToken` and associate it with the active session. |
+| GET | `/api/notifications` | Read the notification list. |
+| GET | `/api/notifications/unread` | Read unread counts. |
+| PATCH | `/api/notifications/:id/read` | Mark a notification as read. |
+| GET | `/api/notifications/mute/:chatId` | Read per-chat mute status. |
+| POST | `/api/notifications/mute` | Set a chat's mute state using `chatId` and `muteOption`. |
+| GET, PUT | `/api/notifications/mute-all` | Read or set account-wide mute. Send `minutes` as `15`, `16`, `1440`, or `0` to clear it. |
+
+The notification service persists notification records and can deliver updates over Socket.IO and through the Expo Push API. The reminder scheduler runs every five minutes and checks for assignments due in roughly two days, one day, or one hour. It targets active members in the assignment audience who have yet to submit and records each reminder interval in Oracle.
+
+## Socket.IO
+
+Connect to the HTTP origin using the default `/socket.io/` path and supply the JWT as `auth.token`. The server checks the token and device session, then places the socket in a per-user room. Subscribe to a conversation using `join_chat`. The server checks active membership before accepting the subscription. After reconnecting, rejoin the conversation and use the HTTP history endpoint to recover missed messages.
+
+```js
+import { io } from "socket.io-client";
+
+const socket = io("http://localhost:5000", { auth: { token } });
+
+socket.on("connect", () => {
+  socket.emit("join_chat", { chatId: 42 }, ({ joined }) => {
+    console.log("Subscribed:", joined);
+  });
+});
 ```
 
-## Scripts
+| Client event | Payload |
+| --- | --- |
+| `join_chat`, `leave_chat` | `{ chatId }`. `join_chat` supports a `{ joined }` acknowledgment. |
+| `typing_start`, `typing_stop` | `{ chatId }` for a subscribed conversation. |
+| `message_delivered`, `message_seen` | `{ chatId, messageId }`. |
+| `chat_seen` | `{ chatId, throughId }`; marks the conversation read through that message. |
+| `get_user_status` | `{ userId }`; requests presence for a user. |
 
-- `npm run dev` — runs the server with nodemon for live reloads
-- `npm start` — starts the server in normal mode
+| Server events | Purpose |
+| --- | --- |
+| `receive_message`, `message_edited`, `message_deleted`, `message_status` | Message and delivery state changes. |
+| `chat_list_changed`, `chat_wallpaper_updated` | Conversation list and wallpaper updates. |
+| `user_status`, `user_typing` | Presence and typing updates. |
+| `group_pinned_update`, `group_profile_updated`, `group_member_left`, `group_member_removed` | Pinned post, profile, and membership updates. |
+| `notification:new`, `notification:read` | New notification and read-state updates. |
+| `device-session-ended` | Session revoked or expired. |
 
-## Notes
+## Deployment and operations
 
-This repository is structured as a backend service for a messaging application and is designed to work with a client/mobile app that consumes the REST and Socket.IO APIs.
+- Start the service with `npm start` and provide environment variables through the host. Serve the API over HTTPS and forward Socket.IO polling and WebSocket upgrades through the reverse proxy.
+- Allow the required upload sizes at the proxy, including multipart overhead, and account for the server's two-minute upload timeout. Ensure the application can write to its system temporary directory.
+- Run one server instance with the current configuration. OTPs, socket presence, and upload coordination are process-local, and every process starts a reminder scheduler.
+- The Oracle pool starts with two connections and can grow to ten per process. Startup exits if pool creation fails. API errors recognized as Oracle driver or database errors can include `X-Database-Error: 1`. Use an authenticated database-backed request to verify Oracle after deployment.
+- Registration and login currently call the BulkSMSBD endpoint over HTTP, and phone changes use its HTTPS endpoint. An HTTPS reverse proxy covers client-to-server traffic.
+- Keep JWTs, encryption keys, and provider credentials out of source control. Back up Oracle data and retain the encryption key in your secret store.
 
-The server includes both database-driven business logic and real-time communication channels, making it suitable for production-ready messaging workflows with authentication, media, and collaboration features.
+## Development commands
+
+| Command | Purpose |
+| --- | --- |
+| `npm run dev` | Start with nodemon for local development. |
+| `npm start` | Start the HTTP server, Socket.IO, and reminder scheduler. |
+| `npm test` | Run Node's test runner against `test/*.test.js`. This checkout has no tracked files matching that pattern. |
+| `npm run format` | Format the repository with Prettier. |
+| `npm run format:check` | Check repository formatting. |
+
+For a smoke check, request health, sign in from the client, verify the session appears under linked devices, and exchange messages between two accounts. Exercise a media upload and check that the recipient can open it. Verify SMS and push delivery with configured providers and a registered device.

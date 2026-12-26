@@ -7,6 +7,7 @@ import { visiblePhoneSql } from "../utils/phonePrivacy.js";
  * GET /api/search?q=query
  * Unified search for Contacts, Direct Chats, and Groups
  */
+// searches across the user’s available records
 export const searchAll = async (req, res, userId) => {
   let connection;
   try {
@@ -20,7 +21,7 @@ export const searchAll = async (req, res, userId) => {
           contacts: [],
           directChats: [],
           groups: [],
-        })
+        }),
       );
     }
 
@@ -41,10 +42,14 @@ export const searchAll = async (req, res, userId) => {
           OR (${phone}) LIKE :query
         )
     `;
-    const contactsResult = await connection.execute(contactsSql, {
-      userId,
-      query: searchPattern,
-    }, { outFormat: oracledb.OUT_FORMAT_ARRAY });
+    const contactsResult = await connection.execute(
+      contactsSql,
+      {
+        userId,
+        query: searchPattern,
+      },
+      { outFormat: oracledb.OUT_FORMAT_ARRAY },
+    );
 
     const contacts = contactsResult.rows.map((row) => ({
       userId: row[0],
@@ -109,7 +114,7 @@ export const searchAll = async (req, res, userId) => {
         contacts,
         directChats,
         groups,
-      })
+      }),
     );
   } catch (err) {
     console.error("Error performing search:", err);

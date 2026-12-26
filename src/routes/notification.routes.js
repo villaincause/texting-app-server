@@ -1,15 +1,25 @@
+import { getConnection } from "../config/database.js";
+import {
+  getNotificationMute,
+  setNotificationMute,
+  validMuteDuration,
+} from "../services/notificationMute.js";
 import {
   getChatMuteStatus,
+  getUnreadCounts,
   getUserNotifications,
+  markNotificationRead,
   registerPushToken,
   setChatMute,
 } from "../controllers/notification.controller.js";
 
+// sends response
 const sendResponse = (res, statusCode, data) => {
   res.writeHead(statusCode, { "Content-Type": "application/json" });
   res.end(JSON.stringify(data));
 };
 
+// routes notification requests to their handlers
 export const handleNotificationRoutes = async (req, res, userId) => {
   const parsedUrl = new URL(
     req.url,
@@ -23,6 +33,31 @@ export const handleNotificationRoutes = async (req, res, userId) => {
     return true;
   }
 
+  if (
+    pathname === "/api/notifications/mute-all" &&
+    ["GET", "PUT"].includes(method)
+  ) {
+    const minutes = body?.minutes;
+    if (method === "PUT" && !validMuteDuration(minutes)) {
+      sendResponse(res, 400, {
+        error: "Choose 15 minutes, 16 minutes, or 24 hours.",
+      });
+      return true;
+    }
+    const connection = await getConnection();
+    try {
+      if (method === "PUT")
+        await setNotificationMute(connection, userId, minutes);
+      res.setHeader("Cache-Control", "no-store");
+      sendResponse(res, 200, {
+        mutedUntil: await getNotificationMute(connection, userId),
+      });
+    } finally {
+      await connection.close();
+    }
+    return true;
+  }
+
   // POST /api/notifications/register-token -> Save Expo push token
   if (pathname === "/api/notifications/register-token" && method === "POST") {
     await registerPushToken(req, res, body, userId);
@@ -32,6 +67,17 @@ export const handleNotificationRoutes = async (req, res, userId) => {
   // GET /api/notifications -> Fetch all notifications for the user
   if (pathname === "/api/notifications" && method === "GET") {
     await getUserNotifications(req, res, userId);
+    return true;
+  }
+
+  if (pathname === "/api/notifications/unread" && method === "GET") {
+    await getUnreadCounts(req, res, userId);
+    return true;
+  }
+
+  const readMatch = pathname.match(/^\/api\/notifications\/(\d+)\/read\/?$/);
+  if (readMatch && method === "PATCH") {
+    await markNotificationRead(req, res, userId, Number(readMatch[1]));
     return true;
   }
 

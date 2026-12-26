@@ -2,6 +2,11 @@ import { Server } from "socket.io";
 import oracledb from "oracledb";
 import { verifyToken } from "../utils/jwt.js";
 import {
+  authorizeDeviceSession,
+  resolveDeviceSession,
+  linkedDeviceRoom,
+} from "../services/linkedDevices.js";
+import {
   markChatSeen,
   markMessageDelivered,
   markMessageSeen,
@@ -12,6 +17,7 @@ let io = null;
 
 const onlineUsers = new Map();
 
+// adds user socket
 const addUserSocket = (userId, socketId) => {
   const numericUserId = Number(userId);
 
@@ -22,6 +28,7 @@ const addUserSocket = (userId, socketId) => {
   onlineUsers.get(numericUserId).add(socketId);
 };
 
+// removes user socket
 const removeUserSocket = (userId, socketId) => {
   const numericUserId = Number(userId);
   const sockets = onlineUsers.get(numericUserId);
@@ -40,6 +47,7 @@ const removeUserSocket = (userId, socketId) => {
   return false;
 };
 
+// sets user online
 const setUserOnline = async (userId) => {
   let connection;
 
@@ -70,6 +78,7 @@ const setUserOnline = async (userId) => {
   }
 };
 
+// sets user offline
 const setUserOffline = async (userId) => {
   let connection;
 
@@ -115,6 +124,7 @@ const setUserOffline = async (userId) => {
   }
 };
 
+// gets user presence
 const getUserPresence = async (userId) => {
   let connection;
 
@@ -158,6 +168,7 @@ const getUserPresence = async (userId) => {
   }
 };
 
+// initializes socket
 export const initializeSocket = (server) => {
   io = new Server(server, {
     cors: {
@@ -184,10 +195,50 @@ export const initializeSocket = (server) => {
     }
 
     socket.user = decoded;
+    socket.deviceSession = {
+      id: resolveDeviceSession(decoded, token).id,
+      token,
+    };
     next();
   });
 
   io.on("connection", async (socket) => {
+    const { exp } = socket.user;
+    const { id: linkedDeviceId, token } = socket.deviceSession;
+    if (linkedDeviceId) {
+      // join before checking so unlinking also catches a socket starting up
+      socket.join(linkedDeviceRoom(linkedDeviceId));
+      const validation = authorizeDeviceSession(
+        socket.user,
+        token,
+        socket.request,
+      ).catch((error) => {
+        console.error("Could not validate linked socket:", error);
+        return false;
+      });
+      socket.use((_, next) => {
+        validation.then((active) => {
+          if (active && socket.connected) next();
+        });
+      });
+      if (
+        !(await validation) ||
+        !socket.connected ||
+        exp * 1000 <= Date.now()
+      ) {
+        socket.emit("device-session-ended");
+        socket.disconnect(true);
+        return;
+      }
+      const expiry = setTimeout(
+        () => {
+          socket.emit("device-session-ended");
+          socket.disconnect(true);
+        },
+        exp * 1000 - Date.now(),
+      );
+      socket.once("disconnect", () => clearTimeout(expiry));
+    }
     const userId = Number(socket.user.userId);
     console.log(`[Socket] User connected: ID ${userId} (Socket: ${socket.id})`);
 
@@ -195,10 +246,14 @@ export const initializeSocket = (server) => {
     addUserSocket(userId, socket.id);
     socket.join(`user_${userId}`);
 
+    // marks the conversation as read for the current user
     socket.on("chat_seen", async (payload) => {
       const chatId = Number(payload?.chatId);
       const throughId = Number(payload?.throughId);
-      if (![chatId, throughId].every((id) => Number.isSafeInteger(id) && id > 0)) return;
+      if (
+        ![chatId, throughId].every((id) => Number.isSafeInteger(id) && id > 0)
+      )
+        return;
 
       let connection;
       try {
@@ -222,24 +277,16 @@ export const initializeSocket = (server) => {
       } finally {
         if (connection) {
           await connection.close().catch((error) => {
-            console.error("[Socket] Failed to release chat seen connection:", error);
+            console.error(
+              "[Socket] Failed to release chat seen connection:",
+              error,
+            );
           });
         }
       }
     });
 
-    if (!alreadyOnline) {
-      await setUserOnline(userId);
-
-      io.emit("user_status", {
-        userId,
-        status: "ONLINE",
-        lastSeen: null,
-      });
-
-      console.log(`[Socket] User ${userId} is now ONLINE`);
-    }
-
+    // sends the requested user’s presence to this device
     socket.on("get_user_status", async (payload) => {
       try {
         const targetUserId =
@@ -267,18 +314,52 @@ export const initializeSocket = (server) => {
       }
     });
 
-    socket.on("join_chat", (payload) => {
-      const chatId = typeof payload === "object" ? payload?.chatId : payload;
-      if (!chatId) return;
-      socket.join(`chat_${chatId}`);
+    const pendingJoins = new Map();
+
+    // recheck active membership before subscribing to conversation data
+    socket.on("join_chat", async (payload, acknowledge) => {
+      const chatId = Number(
+        typeof payload === "object" ? payload?.chatId : payload,
+      );
+      if (!Number.isSafeInteger(chatId) || chatId <= 0) return;
+      const room = `chat_${chatId}`;
+      const join = Symbol();
+      pendingJoins.set(chatId, join);
+      let connection;
+      try {
+        connection = await getConnection();
+        const { rows } = await connection.execute(
+          "SELECT 1 FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :userId AND LEFT_AT IS NULL",
+          { chatId, userId },
+        );
+        if (pendingJoins.get(chatId) !== join || !socket.connected) return;
+        if (rows.length) await socket.join(room);
+        if (typeof acknowledge === "function")
+          acknowledge({ joined: rows.length > 0 });
+      } catch (error) {
+        console.warn("Chat subscription failed:", error.message);
+        if (typeof acknowledge === "function") acknowledge({ joined: false });
+      } finally {
+        if (pendingJoins.get(chatId) === join) pendingJoins.delete(chatId);
+        if (connection)
+          await connection
+            .close()
+            .catch((error) =>
+              console.warn("Chat subscription release failed:", error.message),
+            );
+      }
     });
 
     socket.on("leave_chat", (payload) => {
-      const chatId = typeof payload === "object" ? payload?.chatId : payload;
-      if (!chatId) return;
+      const chatId = Number(
+        typeof payload === "object" ? payload?.chatId : payload,
+      );
+      if (!Number.isSafeInteger(chatId) || chatId <= 0) return;
+      pendingJoins.delete(chatId);
       socket.leave(`chat_${chatId}`);
     });
 
+    // records that a device received a message
     socket.on("message_delivered", async (payload) => {
       try {
         const messageId =
@@ -303,6 +384,7 @@ export const initializeSocket = (server) => {
       }
     });
 
+    // records that a user read a message
     socket.on("message_seen", async (payload) => {
       try {
         const messageId =
@@ -327,30 +409,35 @@ export const initializeSocket = (server) => {
       }
     });
 
-    socket.on("typing_start", (payload) => {
-      const chatId = typeof payload === "object" ? payload?.chatId : payload;
-      if (!chatId) return;
-
+    const typingChats = new Set();
+    const updateTyping = (payload, isTyping) => {
+      const chatId = Number(
+        typeof payload === "object" ? payload?.chatId : payload,
+      );
+      if (
+        !socket.rooms.has(`chat_${chatId}`) ||
+        typingChats.has(chatId) === isTyping
+      )
+        return;
+      if (isTyping) typingChats.add(chatId);
+      else typingChats.delete(chatId);
       socket.to(`chat_${chatId}`).emit("user_typing", {
         chatId,
         userId,
         username: socket.user.username,
-        isTyping: true,
+        isTyping,
       });
+    };
+    // broadcasts typing state to the conversation
+    socket.on("typing_start", (payload) => updateTyping(payload, true));
+    socket.on("typing_stop", (payload) => updateTyping(payload, false));
+    socket.on("leave_chat", (payload) => {
+      typingChats.delete(
+        Number(typeof payload === "object" ? payload?.chatId : payload),
+      );
     });
 
-    socket.on("typing_stop", (payload) => {
-      const chatId = typeof payload === "object" ? payload?.chatId : payload;
-      if (!chatId) return;
-
-      socket.to(`chat_${chatId}`).emit("user_typing", {
-        chatId,
-        userId,
-        username: socket.user.username,
-        isTyping: false,
-      });
-    });
-
+    // cleans up the dropped connection and updates presence
     socket.on("disconnect", async (reason) => {
       console.log(
         `[Socket] User disconnected: ID ${userId}, reason: ${reason}`,
@@ -372,11 +459,23 @@ export const initializeSocket = (server) => {
           : new Date().toISOString(),
       });
     });
+    if (!alreadyOnline) {
+      await setUserOnline(userId);
+
+      io.emit("user_status", {
+        userId,
+        status: "ONLINE",
+        lastSeen: null,
+      });
+
+      console.log(`[Socket] User ${userId} is now ONLINE`);
+    }
   });
 
   return { io, userSockets: onlineUsers };
 };
 
+// returns the active socket server
 export const getIO = () => {
   if (!io) {
     throw new Error("Socket.io has not been initialized!");
@@ -384,6 +483,7 @@ export const getIO = () => {
   return io;
 };
 
+// gets user sockets
 export const getUserSockets = () => onlineUsers;
 
 // notify only current chat members, including devices outside the chat room
@@ -404,6 +504,7 @@ export async function notifyChatListChanged(connection, chatId) {
   }
 }
 
+// checks whether user is online
 export const isUserOnline = (userId) => {
   return onlineUsers.has(Number(userId));
 };

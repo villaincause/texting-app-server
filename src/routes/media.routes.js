@@ -1,9 +1,11 @@
+import { authenticateToken } from "../middleware/auth.js";
+import { handleUploadAttachment } from "../controllers/attachmentUpload.controller.js";
 import {
-  handleGenerateUploadSignature,
   handleGetMediaFile,
   handleUploadProfilePicture,
 } from "../controllers/media.controller.js";
 
+// routes media requests to their handlers
 export const handleMediaRoutes = async (req, res) => {
   // Remove the query string, if one exists.
   const pathname = req.url.split("?")[0];
@@ -19,9 +21,9 @@ export const handleMediaRoutes = async (req, res) => {
     return true;
   }
 
-  // Generate Cloudinary upload signature
-  if (pathname === "/api/media/signature" && req.method === "POST") {
-    await handleGenerateUploadSignature(req, res);
+  if (pathname === "/api/media/attachments" && req.method === "POST") {
+    if (authenticateToken(req, res)) await handleUploadAttachment(req, res);
+    else req.resume();
     return true;
   }
 

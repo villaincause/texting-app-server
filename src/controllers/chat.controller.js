@@ -1,9 +1,13 @@
+import { audienceFilter } from "../utils/groupRoles.js";
 import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 import { visiblePhoneSql } from "../utils/phonePrivacy.js";
-import { matchesChatCategory } from "../utils/chatCategory.js";
-import { getIO, isUserOnline, notifyChatListChanged } from "../socket/socket.js";
+import {
+  getIO,
+  isUserOnline,
+  notifyChatListChanged,
+} from "../socket/socket.js";
 import { decryptText } from "../utils/encryption.js";
 import {
   decodeChatMessageText,
@@ -153,7 +157,7 @@ export async function handleGetUserChats(req, res) {
   try {
     connection = await getConnection();
 
-    const primarySql = `
+    const eligibleSql = `
       SELECT 
         c.CHAT_ID,
         c.CHAT_TYPE,
@@ -167,6 +171,7 @@ export async function handleGetUserChats(req, res) {
         ) END AS MEMBER_COUNT,
         gm.GROUP_TYPE,
         gm.DESCRIPTION AS GROUP_DESCRIPTION,
+        gm.PROFILE_PICTURE AS GROUP_PROFILE_PICTURE,
         lm.MESSAGE_ID AS LAST_MESSAGE_ID,
         lm.MESSAGE_TEXT AS LAST_MESSAGE_TEXT,
         lm.MESSAGE_TYPE AS LAST_MESSAGE_TYPE,
@@ -179,6 +184,7 @@ export async function handleGetUserChats(req, res) {
         ) THEN 1 ELSE 0 END AS LAST_MESSAGE_SEEN,
         (SELECT COUNT(*) FROM MESSAGE unread
          WHERE unread.CHAT_ID = c.CHAT_ID AND unread.SENDER_ID <> :userId
+           AND ${audienceFilter("MESSAGE", "unread.MESSAGE_ID")}
            AND unread.SENT_AT >= cm.JOINED_AT
            AND NVL(unread.DELETED_FOR_ALL, 'N') <> 'Y'
            AND NOT EXISTS (
@@ -196,77 +202,74 @@ export async function handleGetUserChats(req, res) {
         u.FULL_NAME AS OTHER_FULL_NAME,
         u.PROFILE_PICTURE AS OTHER_PROFILE_PICTURE,
         u.IS_ONLINE AS OTHER_IS_ONLINE,
-        u.LAST_SEEN AS OTHER_LAST_SEEN
+        u.LAST_SEEN AS OTHER_LAST_SEEN,
+        saved.SAVED_NAME AS SAVED_CONTACT_NAME
       FROM CHAT c
       JOIN CHAT_MEMBER cm ON c.CHAT_ID = cm.CHAT_ID
       LEFT JOIN GROUP_METADATA gm ON c.CHAT_ID = gm.CHAT_ID
-      LEFT JOIN (
-        SELECT 
-          CHAT_ID,
-          MESSAGE_ID,
-          MESSAGE_TEXT,
-          MESSAGE_TYPE,
-          SENT_AT,
-          SENDER_ID,
-          ROW_NUMBER() OVER (PARTITION BY CHAT_ID ORDER BY SENT_AT DESC, MESSAGE_ID DESC) AS RN
+      OUTER APPLY (
+        SELECT m.MESSAGE_ID, m.MESSAGE_TEXT, m.MESSAGE_TYPE, m.SENT_AT, m.SENDER_ID
         FROM MESSAGE m
-        WHERE NOT EXISTS (
+        WHERE m.CHAT_ID = c.CHAT_ID AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")} AND NOT EXISTS (
           SELECT 1 FROM MESSAGE_DELETE md
           WHERE md.MESSAGE_ID = m.MESSAGE_ID AND md.USER_ID = :userId
         )
-      ) lm ON lm.CHAT_ID = c.CHAT_ID AND lm.RN = 1
-      LEFT JOIN CHAT_MEMBER cm2 
-        ON c.CHAT_ID = cm2.CHAT_ID 
-        AND cm2.USER_ID != :userId 
-        AND c.CHAT_TYPE = 'DIRECT'
+        ORDER BY m.SENT_AT DESC, m.MESSAGE_ID DESC
+        FETCH FIRST 1 ROW ONLY
+      ) lm
+      OUTER APPLY (
+        SELECT peer.USER_ID FROM CHAT_MEMBER peer
+        WHERE peer.CHAT_ID = c.CHAT_ID AND peer.USER_ID <> :userId AND c.CHAT_TYPE = 'DIRECT'
+        ORDER BY peer.USER_ID
+        FETCH FIRST 1 ROW ONLY
+      ) cm2
       LEFT JOIN USERS u ON cm2.USER_ID = u.USER_ID
+      LEFT JOIN CONTACTS saved ON saved.USER_ID = :userId AND saved.CONTACT_USER_ID = u.USER_ID
       WHERE cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
         ${requestedId === null ? "" : "AND c.CHAT_ID = :chatId"}
-      ORDER BY NVL(lm.SENT_AT, c.CREATED_AT) DESC, lm.MESSAGE_ID DESC NULLS LAST, c.CHAT_ID DESC
+        ${category === "groups" ? "AND c.CHAT_TYPE = 'GROUP'" : ""}
     `;
+    const order =
+      "NVL(LAST_MESSAGE_SENT_AT, CREATED_AT) DESC, LAST_MESSAGE_ID DESC NULLS LAST, CHAT_ID DESC";
+    const filtered = `SELECT * FROM eligible ${category === "unread" ? "WHERE UNREAD_COUNT > 0" : ""}`;
+    // encrypted previews still need application-side matching
+    const sql = `WITH eligible AS (${eligibleSql}), filtered AS (${filtered})
+      ${
+        search
+          ? `SELECT * FROM filtered ORDER BY ${order}`
+          : `SELECT totals.TOTAL_CHAT_COUNT, page.*
+           FROM (SELECT COUNT(*) AS TOTAL_CHAT_COUNT FROM filtered) totals
+           LEFT JOIN (
+             SELECT * FROM filtered ORDER BY ${order}
+             OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY
+           ) page ON 1 = 1
+           ORDER BY ${order}`
+      }`;
 
     const result = await connection.execute(
-      primarySql,
-      requestedId === null ? { userId } : { userId, chatId },
+      sql,
+      {
+        userId,
+        ...(requestedId === null ? {} : { chatId }),
+        ...(search ? {} : { offset, limit }),
+      },
       {
         outFormat: oracledb.OUT_FORMAT_OBJECT,
-        fetchInfo: {
-          LAST_MESSAGE_TEXT: { type: oracledb.STRING },
-        },
+        fetchInfo: { LAST_MESSAGE_TEXT: { type: oracledb.STRING } },
       },
     );
 
-    const savedNamesByContactId = new Map();
-    try {
-      const contactsResult = await connection.execute(
-        `SELECT CONTACT_USER_ID, SAVED_NAME FROM CONTACTS WHERE USER_ID = :userId`,
-        { userId },
-        { outFormat: oracledb.OUT_FORMAT_OBJECT },
-      );
-      for (const cRow of contactsResult.rows || []) {
-        if (cRow.CONTACT_USER_ID != null && cRow.SAVED_NAME) {
-          savedNamesByContactId.set(
-            String(cRow.CONTACT_USER_ID),
-            cRow.SAVED_NAME,
-          );
-        }
-      }
-    } catch {}
+    const pagedChats = [];
+    let total = search ? 0 : Number(result.rows?.[0]?.TOTAL_CHAT_COUNT ?? 0);
 
-    const seenChatIds = new Set();
-    const allFormattedChats = [];
-
-    for (const row of result.rows || []) {
-      if (!matchesChatCategory(row, category)) continue;
-      const chatKey = String(row.CHAT_ID);
-      if (seenChatIds.has(chatKey)) continue;
-      seenChatIds.add(chatKey);
-
+    for (const {
+      TOTAL_CHAT_COUNT,
+      SAVED_CONTACT_NAME,
+      ...row
+    } of result.rows || []) {
+      if (row.CHAT_ID == null) continue;
       const isGroup = row.CHAT_TYPE === "GROUP";
-      const savedContactName =
-        !isGroup && row.OTHER_USER_ID != null
-          ? savedNamesByContactId.get(String(row.OTHER_USER_ID))
-          : null;
+      const savedContactName = SAVED_CONTACT_NAME;
 
       const resolvedName = isGroup
         ? row.TITLE || "Group Chat"
@@ -290,9 +293,9 @@ export async function handleGetUserChats(req, res) {
           .filter(Boolean)
           .map((v) => String(v).toLowerCase());
 
-        if (!haystacks.some((h) => h.includes(search))) {
-          continue;
-        }
+        if (!haystacks.some((h) => h.includes(search))) continue;
+        const matchedIndex = total++;
+        if (matchedIndex < offset || pagedChats.length === limit) continue;
       }
 
       const isOtherOnline =
@@ -300,7 +303,7 @@ export async function handleGetUserChats(req, res) {
         row.OTHER_IS_ONLINE === 1 ||
         row.OTHER_IS_ONLINE === true;
 
-      allFormattedChats.push({
+      pagedChats.push({
         ...row,
         LAST_MESSAGE_TEXT: decryptedLastMessage || null,
         CHAT_NAME: resolvedName,
@@ -328,8 +331,7 @@ export async function handleGetUserChats(req, res) {
       });
     }
 
-    const pagedChats = allFormattedChats.slice(offset, offset + limit);
-    const hasMore = offset + limit < allFormattedChats.length;
+    const hasMore = offset + limit < total;
 
     if (!res.headersSent) {
       res.writeHead(200);
@@ -339,7 +341,7 @@ export async function handleGetUserChats(req, res) {
           limit,
           offset,
           hasMore,
-          total: allFormattedChats.length,
+          total,
         }),
       );
     }
@@ -439,7 +441,7 @@ export async function handleGetGroupMembers(req, res, chatId) {
 // Add Member(s) to a Group Chat (Restricted to requester's saved CONTACTS)
 export async function handleAddGroupMember(req, res, chatId) {
   const currentUserId = req.user?.userId || req.userId;
-  const { targetUserId, memberIds, role } = req.body || {};
+  const { targetUserId, memberIds } = req.body || {};
 
   const rawTargetIds =
     memberIds && Array.isArray(memberIds)
@@ -522,7 +524,7 @@ export async function handleAddGroupMember(req, res, chatId) {
 
     const insertSql = `
       INSERT INTO CHAT_MEMBER (CHAT_ID, USER_ID, ROLE, JOINED_AT)
-      SELECT :chatId, :targetUserId, :role, SYSDATE
+      SELECT :chatId, :targetUserId, 'MEMBER', SYSDATE
       FROM DUAL
       WHERE EXISTS (
         SELECT 1
@@ -537,14 +539,11 @@ export async function handleAddGroupMember(req, res, chatId) {
     `;
 
     let totalInserted = 0;
-    const assignedRole = role || "MEMBER";
-
     for (const uid of targetIds) {
       const result = await connection.execute(insertSql, {
         chatId: Number(chatId),
         currentUserId: Number(currentUserId),
         targetUserId: uid,
-        role: assignedRole,
       });
       totalInserted += result.rowsAffected;
     }
@@ -615,9 +614,9 @@ export async function handleLeaveGroup(req, res, chatId) {
 
     // Verify chat exists and is a GROUP
     const chatRes = await connection.execute(
-      `SELECT CHAT_TYPE FROM CHAT WHERE CHAT_ID = :chatId`,
+      `SELECT CHAT_TYPE FROM CHAT WHERE CHAT_ID = :chatId FOR UPDATE`,
       { chatId: numericChatId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT, autoCommit: false },
     );
 
     if (!chatRes.rows || chatRes.rows.length === 0) {
@@ -752,6 +751,7 @@ export async function handleGetChatSharedResources(req, res, chatId) {
 
     const baseVisibilityFilter = `
       m.CHAT_ID = :chatId
+      AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")}
       AND m.DELETED_FOR_ALL = 'N'
       AND NOT EXISTS (
         SELECT 1 FROM MESSAGE_DELETE md
@@ -919,9 +919,10 @@ export async function handleGetStarredMessages(req, res, chatId) {
     const fetchLimit = limit + 1;
     const binds = {
       userId: Number(userId),
-      chatId: Number(chatId),
       fetchLimit,
     };
+
+    if (chatId != null) binds.chatId = Number(chatId);
 
     let cursorClause = "";
     if (beforeStarId) {
@@ -950,7 +951,11 @@ export async function handleGetStarredMessages(req, res, chatId) {
       JOIN MESSAGE m ON sm.MESSAGE_ID = m.MESSAGE_ID
       JOIN USERS u ON m.SENDER_ID = u.USER_ID
       WHERE sm.USER_ID = :userId
-        AND sm.CHAT_ID = :chatId
+        ${chatId == null ? "" : "AND sm.CHAT_ID = :chatId"}
+        AND NOT EXISTS (
+          SELECT 1 FROM MESSAGE_DELETE md WHERE md.MESSAGE_ID = m.MESSAGE_ID AND md.USER_ID = :userId
+        )
+        AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")}
         AND NVL(m.DELETED_FOR_ALL, 'N') = 'N'
         AND EXISTS (
           SELECT 1 FROM CHAT_MEMBER active_member
@@ -974,7 +979,8 @@ export async function handleGetStarredMessages(req, res, chatId) {
 
     for (const r of rows) {
       if (r.MESSAGE_TEXT) {
-        if (isWallpaperNotice(r.MESSAGE_TEXT)) r.MESSAGE_TYPE = WALLPAPER_CHANGE_TYPE;
+        if (isWallpaperNotice(r.MESSAGE_TEXT))
+          r.MESSAGE_TYPE = WALLPAPER_CHANGE_TYPE;
         r.MESSAGE_TEXT = decodeChatMessageText(r.MESSAGE_TEXT);
       }
     }
@@ -1015,8 +1021,7 @@ export async function handleGetStarredMessages(req, res, chatId) {
       });
     }
 
-    const nextCursor =
-      rows.length > 0 ? rows[rows.length - 1].STAR_ID : null;
+    const nextCursor = rows.length > 0 ? rows[rows.length - 1].STAR_ID : null;
 
     if (!res.headersSent) {
       res.writeHead(200);
@@ -1052,7 +1057,11 @@ export async function handleUpdateChatWallpaper(req, res, chatId) {
   const numericChatId = Number(chatId);
   const wallpaper = normalizeWallpaper(req.body?.wallpaper);
 
-  if (!Number.isSafeInteger(numericChatId) || numericChatId <= 0 || !wallpaper) {
+  if (
+    !Number.isSafeInteger(numericChatId) ||
+    numericChatId <= 0 ||
+    !wallpaper
+  ) {
     if (!res.headersSent) {
       res.writeHead(400);
       return res.end(JSON.stringify({ error: "Invalid wallpaper payload." }));
@@ -1136,7 +1145,10 @@ export async function handleUpdateChatWallpaper(req, res, chatId) {
       try {
         await notifyChatListChanged(connection, numericChatId);
         const room = getIO().to(`chat_${numericChatId}`);
-        room.emit("chat_wallpaper_updated", { chatId: numericChatId, wallpaper });
+        room.emit("chat_wallpaper_updated", {
+          chatId: numericChatId,
+          wallpaper,
+        });
         room.emit("receive_message", {
           MESSAGE_ID: messageId,
           CHAT_ID: numericChatId,

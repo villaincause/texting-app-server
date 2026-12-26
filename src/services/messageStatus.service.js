@@ -1,3 +1,4 @@
+import { audienceFilter } from "../utils/groupRoles.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
 
@@ -20,8 +21,8 @@ export async function markMessageDelivered(messageId, userId) {
       FROM MESSAGE m
       JOIN CHAT_MEMBER cm
         ON cm.CHAT_ID = m.CHAT_ID
-       AND cm.USER_ID = :userId
-      WHERE m.MESSAGE_ID = :messageId
+       AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
+      WHERE m.MESSAGE_ID = :messageId AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")}
     `;
 
     const messageResult = await connection.execute(
@@ -162,8 +163,8 @@ export async function markMessageSeen(messageId, userId) {
       FROM MESSAGE m
       JOIN CHAT_MEMBER cm
         ON cm.CHAT_ID = m.CHAT_ID
-       AND cm.USER_ID = :userId
-      WHERE m.MESSAGE_ID = :messageId
+       AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
+      WHERE m.MESSAGE_ID = :messageId AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")}
     `;
 
     const messageResult = await connection.execute(
@@ -276,11 +277,14 @@ export async function markMessageSeen(messageId, userId) {
   }
 }
 
+// records that the user has seen the chat
 export async function markChatSeen(connection, { chatId, userId, throughId }) {
   // only mark messages through the latest message loaded by the reader
   const eligibleMessages = `SELECT m.MESSAGE_ID, :userId AS USER_ID
        FROM MESSAGE m
        JOIN MESSAGE boundary ON boundary.MESSAGE_ID = :throughId
+         AND ${audienceFilter("MESSAGE", "boundary.MESSAGE_ID")}
+         AND ${audienceFilter("MESSAGE", "m.MESSAGE_ID")}
          AND boundary.CHAT_ID = m.CHAT_ID
        JOIN CHAT_MEMBER cm ON cm.CHAT_ID = m.CHAT_ID
          AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
@@ -304,17 +308,18 @@ export async function markChatSeen(connection, { chatId, userId, throughId }) {
   });
   if (pending.rows.length === 0) return [];
 
-  const mergeSeen = () => connection.execute(
-    `MERGE INTO MESSAGE_STATUS target
+  const mergeSeen = () =>
+    connection.execute(
+      `MERGE INTO MESSAGE_STATUS target
      USING (${eligibleMessages}) src
      ON (target.MESSAGE_ID = src.MESSAGE_ID AND target.USER_ID = src.USER_ID)
      WHEN MATCHED THEN UPDATE SET STATUS = 'SEEN', STATUS_TIME = CURRENT_TIMESTAMP
        WHERE target.STATUS <> 'SEEN'
      WHEN NOT MATCHED THEN INSERT (MESSAGE_ID, USER_ID, STATUS, STATUS_TIME)
        VALUES (src.MESSAGE_ID, src.USER_ID, 'SEEN', CURRENT_TIMESTAMP)`,
-    binds,
-    { autoCommit: true },
-  );
+      binds,
+      { autoCommit: true },
+    );
   try {
     await mergeSeen();
   } catch (error) {

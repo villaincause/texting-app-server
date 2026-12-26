@@ -1,10 +1,12 @@
 import { searchAll } from "../controllers/search.controller.js";
 
+// sends response
 const sendResponse = (res, statusCode, data) => {
   res.writeHead(statusCode, { "Content-Type": "application/json" });
   res.end(JSON.stringify(data));
 };
 
+// routes search requests to their handlers
 export const handleSearchRoutes = async (req, res, userId) => {
   const { method, url } = req;
 

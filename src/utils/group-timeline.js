@@ -1,3 +1,4 @@
+// shortens text to fit a group timeline entry
 export function fitGroupTimelineMessage(message, encode) {
   let text = message;
   let encrypted = encode(text);

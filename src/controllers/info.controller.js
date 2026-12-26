@@ -1,10 +1,21 @@
+import {
+  audienceFilter,
+  loadAudience,
+  postRoom,
+  resolveAudience,
+  respondRoleError,
+  saveAudience,
+} from "../utils/groupRoles.js";
 import { markDatabaseError } from "../utils/database-error.js";
-import oracledb from 'oracledb';
-import { getConnection } from '../config/database.js';
-import { createAndSendNotification } from '../services/notification.service.js';
-import { getIO, notifyChatListChanged } from '../socket/socket.js';
-import { encryptText } from '../utils/encryption.js';
-import { fitGroupTimelineMessage } from '../utils/group-timeline.js';
+import oracledb from "oracledb";
+import { getConnection } from "../config/database.js";
+import {
+  dispatchGroupNotifications,
+  saveGroupNotifications,
+} from "../services/notification.service.js";
+import { getIO, notifyChatListChanged } from "../socket/socket.js";
+import { encryptText } from "../utils/encryption.js";
+import { fitGroupTimelineMessage } from "../utils/group-timeline.js";
 
 // Helper function to check user role in a chat
 async function getUserRole(connection, chatId, userId) {
@@ -13,63 +24,51 @@ async function getUserRole(connection, chatId, userId) {
   const result = await connection.execute(
     sql,
     { chatId, userId },
-    { outFormat: oracledb.OUT_FORMAT_OBJECT }
+    { outFormat: oracledb.OUT_FORMAT_OBJECT },
   );
   return result.rows.length > 0 ? result.rows[0].ROLE : null;
 }
 
-// Fetch group name and other member IDs for group notifications
-async function getGroupNotificationTargets(connection, chatId, senderId) {
-  const [chatRes, membersRes] = await Promise.all([
-    connection.execute(
-      `SELECT * FROM CHAT WHERE CHAT_ID = :chatId`,
-      { chatId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT }
-    ),
-    connection.execute(
-      `SELECT USER_ID FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID != :senderId`,
-      { chatId, senderId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT }
-    ),
-  ]);
-
-  const chatRow = chatRes.rows[0] || {};
-  const groupName =
-    chatRow.CHAT_NAME || chatRow.NAME || chatRow.TITLE || 'Group Chat';
-  const memberIds = membersRes.rows.map((row) => row.USER_ID);
-
-  return { groupName, memberIds };
-}
-
 // Safely fit any MIME type within Oracle VARCHAR2(50/150) limits
-function normalizeDbFileType(rawType, fileName = '') {
-  const type = String(rawType || '').trim().toLowerCase();
-  const name = String(fileName || '').trim().toLowerCase();
+function normalizeDbFileType(rawType, fileName = "") {
+  const type = String(rawType || "")
+    .trim()
+    .toLowerCase();
+  const name = String(fileName || "")
+    .trim()
+    .toLowerCase();
 
-  if (type.includes('wordprocessingml') || name.endsWith('.docx')) {
-    return 'application/vnd.ms-word';
+  if (type.includes("wordprocessingml") || name.endsWith(".docx")) {
+    return "application/vnd.ms-word";
   }
-  if (type.includes('spreadsheetml') || name.endsWith('.xlsx')) {
-    return 'application/vnd.ms-excel';
+  if (type.includes("spreadsheetml") || name.endsWith(".xlsx")) {
+    return "application/vnd.ms-excel";
   }
-  if (type.includes('presentationml') || name.endsWith('.pptx')) {
-    return 'application/vnd.ms-powerpoint';
+  if (type.includes("presentationml") || name.endsWith(".pptx")) {
+    return "application/vnd.ms-powerpoint";
   }
   if (!type) {
-    return 'application/octet-stream';
+    return "application/octet-stream";
   }
   return type.slice(0, 50);
 }
 
 // Helper to insert a big announcement message into the group chat
-async function insertGroupAnnouncementMessage(
+export async function insertGroupAnnouncementMessage(
   connection,
-  { chatId, senderId, messageText, attachments = [], type = 'ANNOUNCEMENT' }
+  {
+    chatId,
+    senderId,
+    messageText,
+    attachments = [],
+    type = "ANNOUNCEMENT",
+    recipients = null,
+  },
 ) {
   const senderRes = await connection.execute(
     `SELECT USERNAME, FULL_NAME, PROFILE_PICTURE FROM USERS WHERE USER_ID = :senderId`,
     { senderId },
-    { outFormat: oracledb.OUT_FORMAT_OBJECT }
+    { outFormat: oracledb.OUT_FORMAT_OBJECT },
   );
   const senderInfo = senderRes.rows[0] || {};
 
@@ -88,13 +87,14 @@ async function insertGroupAnnouncementMessage(
         messageText: encrypted,
         messageType,
         messageId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
-      }, { autoCommit: false }
+      },
+      { autoCommit: false },
     );
     newMessageId = msgRes.outBinds.messageId[0];
   } catch (err) {
     // Fallback to 'TEXT' if the database has a strict CHECK constraint on MESSAGE_TYPE
-    if (messageType === 'ANNOUNCEMENT' && err.errorNum === 2290) {
-      messageType = 'TEXT';
+    if (messageType === "ANNOUNCEMENT" && err.errorNum === 2290) {
+      messageType = "TEXT";
       const fallbackRes = await connection.execute(
         `INSERT INTO MESSAGE (CHAT_ID, SENDER_ID, MESSAGE_TEXT, MESSAGE_TYPE, REPLY_TO)
          VALUES (:chatId, :senderId, :messageText, :messageType, NULL)
@@ -105,7 +105,8 @@ async function insertGroupAnnouncementMessage(
           messageText: encrypted,
           messageType,
           messageId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
-        }, { autoCommit: false }
+        },
+        { autoCommit: false },
       );
       newMessageId = fallbackRes.outBinds.messageId[0];
     } else {
@@ -122,25 +123,29 @@ async function insertGroupAnnouncementMessage(
     `;
 
     for (const att of attachments) {
-      const filePath = att.filePath || att.fileUrl || att.url || att.path || '';
+      const filePath = att.filePath || att.fileUrl || att.url || att.path || "";
       if (!filePath) continue;
 
-      const fileName = att.fileName || att.name || 'Attachment';
+      const fileName = att.fileName || att.name || "Attachment";
       const safeFileType = normalizeDbFileType(
         att.fileType || att.mimeType || att.type,
-        fileName
+        fileName,
       );
       const fileSize = Number(att.fileSize || att.size || 0);
       const encryptedFilePath = encryptText(filePath);
 
-      const attRes = await connection.execute(insertAttachmentSql, {
-        messageId: newMessageId,
-        fileName,
-        filePath: encryptedFilePath,
-        fileType: safeFileType,
-        fileSize,
-        attId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
-      }, { autoCommit: false });
+      const attRes = await connection.execute(
+        insertAttachmentSql,
+        {
+          messageId: newMessageId,
+          fileName,
+          filePath: encryptedFilePath,
+          fileType: safeFileType,
+          fileSize,
+          attId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
+        },
+        { autoCommit: false },
+      );
 
       insertedAttachments.push({
         ATTACHMENT_ID: attRes.outBinds.attId[0],
@@ -155,14 +160,18 @@ async function insertGroupAnnouncementMessage(
 
   await connection.execute(
     `UPDATE CHAT SET LAST_MESSAGE_ID = :newMessageId WHERE CHAT_ID = :chatId`,
-    { newMessageId, chatId }, { autoCommit: false }
+    { newMessageId, chatId },
+    { autoCommit: false },
   );
 
   await connection.execute(
     `INSERT INTO MESSAGE_STATUS (MESSAGE_ID, USER_ID, STATUS)
      VALUES (:newMessageId, :senderId, 'SENT')`,
-    { newMessageId, senderId }, { autoCommit: false }
+    { newMessageId, senderId },
+    { autoCommit: false },
   );
+
+  await saveAudience(connection, chatId, "MESSAGE", newMessageId, recipients);
 
   return {
     MESSAGE_ID: newMessageId,
@@ -174,7 +183,7 @@ async function insertGroupAnnouncementMessage(
     MESSAGE_TEXT: text,
     MESSAGE_TYPE: messageType,
     REPLY_TO: null,
-    IS_EDITED: 'N',
+    IS_EDITED: "N",
     SENT_AT: new Date().toISOString(),
     ATTACHMENTS: insertedAttachments,
   };
@@ -185,6 +194,7 @@ async function insertGroupAnnouncementMessage(
 // ---------------------------------------------------------
 
 export async function handleGetNotices(req, res, chatId) {
+  const userId = req.user?.userId || req.userId;
   let connection;
   try {
     connection = await getConnection();
@@ -195,12 +205,15 @@ export async function handleGetNotices(req, res, chatId) {
       JOIN USERS u ON n.CREATED_BY = u.USER_ID
       LEFT JOIN NOTICE_ATTACHMENT na ON n.NOTICE_ID = na.NOTICE_ID
       WHERE n.CHAT_ID = :chatId
+        AND ${audienceFilter("NOTICE", "n.NOTICE_ID")}
+        AND EXISTS (SELECT 1 FROM CHAT_MEMBER cm WHERE cm.CHAT_ID = n.CHAT_ID
+          AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL)
       ORDER BY n.CREATED_AT DESC
     `;
     const result = await connection.execute(
       sql,
-      { chatId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+      { chatId, userId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
     const noticesMap = new Map();
@@ -227,13 +240,15 @@ export async function handleGetNotices(req, res, chatId) {
       }
     }
 
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ notices: Array.from(noticesMap.values()) }));
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(
+      JSON.stringify({ notices: Array.from(noticesMap.values()) }),
+    );
   } catch (err) {
-    console.error('Fetch Notices Error:', err);
+    console.error("Fetch Notices Error:", err);
     markDatabaseError(res, err);
-    res.writeHead(500, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ error: 'Failed to fetch notices' }));
+    res.writeHead(500, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Failed to fetch notices" }));
   } finally {
     if (connection) {
       try {
@@ -243,40 +258,52 @@ export async function handleGetNotices(req, res, chatId) {
   }
 }
 
+// creates notice
 export async function handleCreateNotice(req, res, chatId) {
   const userId = req.user?.userId || req.userId;
-  const { title, content, attachments } = req.body || {};
+  const { title, content, attachments, roleId } = req.body || {};
 
   if (!title || !content) {
-    res.writeHead(400, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ error: 'Title and content are required' }));
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Title and content are required" }));
   }
 
   let connection;
   try {
     connection = await getConnection();
     const role = await getUserRole(connection, chatId, userId);
-    if (role !== 'ADMIN' && role !== 'OWNER') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
+    if (role !== "ADMIN" && role !== "OWNER") {
+      res.writeHead(403, { "Content-Type": "application/json" });
       return res.end(
-        JSON.stringify({ error: 'Only admins or owners can create notices' })
+        JSON.stringify({ error: "Only admins or owners can create notices" }),
       );
     }
 
+    const recipients = await resolveAudience(
+      connection,
+      chatId,
+      userId,
+      roleId,
+    );
     const insertNoticeSql = `
       INSERT INTO NOTICE (CHAT_ID, CREATED_BY, TITLE, CONTENT)
       VALUES (:chatId, :userId, :title, :content)
       RETURNING NOTICE_ID INTO :noticeId
     `;
-    const noticeResult = await connection.execute(insertNoticeSql, {
-      chatId,
-      userId,
-      title,
-      content,
-      noticeId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
-    }, { autoCommit: false });
+    const noticeResult = await connection.execute(
+      insertNoticeSql,
+      {
+        chatId,
+        userId,
+        title,
+        content,
+        noticeId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
+      },
+      { autoCommit: false },
+    );
 
     const noticeId = noticeResult.outBinds.noticeId[0];
+    await saveAudience(connection, chatId, "NOTICE", noticeId, recipients);
 
     if (attachments && Array.isArray(attachments) && attachments.length > 0) {
       const insertAttSql = `
@@ -284,19 +311,24 @@ export async function handleCreateNotice(req, res, chatId) {
         VALUES (:noticeId, :fileName, :filePath, :fileType, :fileSize)
       `;
       for (const att of attachments) {
-        const filePath = att.filePath || att.fileUrl || att.url || att.path || '';
+        const filePath =
+          att.filePath || att.fileUrl || att.url || att.path || "";
         if (!filePath) continue;
-        const fileName = att.fileName || att.name || 'Notice Attachment';
-        await connection.execute(insertAttSql, {
-          noticeId,
-          fileName,
-          filePath,
-          fileType: normalizeDbFileType(
-            att.fileType || att.mimeType || att.type,
-            fileName
-          ),
-          fileSize: Number(att.fileSize || att.size || 0),
-        }, { autoCommit: false });
+        const fileName = att.fileName || att.name || "Notice Attachment";
+        await connection.execute(
+          insertAttSql,
+          {
+            noticeId,
+            fileName,
+            filePath,
+            fileType: normalizeDbFileType(
+              att.fileType || att.mimeType || att.type,
+              fileName,
+            ),
+            fileSize: Number(att.fileSize || att.size || 0),
+          },
+          { autoCommit: false },
+        );
       }
     }
 
@@ -306,81 +338,56 @@ export async function handleCreateNotice(req, res, chatId) {
       chatId,
       senderId: userId,
       messageText: formattedText,
+      recipients,
       attachments: attachments || [],
     });
 
-    const { groupName, memberIds } = await getGroupNotificationTargets(
-      connection,
+    const notifications = await saveGroupNotifications(connection, {
       chatId,
-      userId
-    );
+      type: "NOTICE",
+      recipients,
+      noticeId,
+      body: title.trim() + " — " + content.trim().slice(0, 120),
+    });
 
     await connection.commit();
 
     // Broadcast live message & pinned banner refresh
     try {
       const io = getIO();
-      io.to(`chat_${chatId}`).emit('receive_message', messagePayload);
+      postRoom(io, chatId, recipients).emit("receive_message", messagePayload);
       await notifyChatListChanged(connection, chatId);
-      io.to(`chat_${chatId}`).emit('group_pinned_update', {
+      postRoom(io, chatId, recipients).emit("group_pinned_update", {
         chatId: Number(chatId),
-        type: 'NOTICE',
+        type: "NOTICE",
         id: noticeId,
         title: title.trim(),
       });
     } catch (socketErr) {
-      console.warn('Notice socket broadcast warning:', socketErr.message);
+      console.warn("Notice socket broadcast warning:", socketErr.message);
     }
 
-    // Send in-app + push notifications to all other group members
-    const senderName =
-      messagePayload.SENDER_FULL_NAME ||
-      messagePayload.SENDER_USERNAME ||
-      'Admin';
-    const previewBody = content.trim()
-      ? `📢 Notice: ${title.trim()} — ${content.trim().slice(0, 120)}`
-      : `📢 Notice: ${title.trim()}`;
+    dispatchGroupNotifications(notifications);
 
-    const notifResults = await Promise.allSettled(
-      memberIds.map((memberId) =>
-        createAndSendNotification(null, null, {
-          userId: memberId,
-          type: 'NOTICE',
-          title: `${senderName} • ${groupName}`,
-          body: previewBody,
-          chatId: Number(chatId),
-          assignmentId: null,
-        })
-      )
-    );
-
-    notifResults.forEach((r, idx) => {
-      if (r.status === 'rejected') {
-        console.error(
-          `[Notice Notification Error] memberId=${memberIds[idx]}:`,
-          r.reason
-        );
-      }
-    });
-
-    res.writeHead(201, { 'Content-Type': 'application/json' });
+    res.writeHead(201, { "Content-Type": "application/json" });
     return res.end(
       JSON.stringify({
-        message: 'Notice created successfully',
+        message: "Notice created successfully",
         noticeId,
         chatMessage: messagePayload,
-      })
+      }),
     );
   } catch (err) {
-    console.error('Create Notice Error:', err);
+    if (respondRoleError(res, err)) return;
+    console.error("Create Notice Error:", err);
     if (connection) {
       try {
         await connection.rollback();
       } catch (e) {}
     }
     markDatabaseError(res, err);
-    res.writeHead(500, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ error: 'Failed to create notice' }));
+    res.writeHead(500, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Failed to create notice" }));
   } finally {
     if (connection) {
       try {
@@ -408,12 +415,15 @@ export async function handleGetAssignments(req, res, chatId) {
       LEFT JOIN ASSIGNMENT_SUBMISSION s ON a.ASSIGNMENT_ID = s.ASSIGNMENT_ID AND s.USER_ID = :userId
       LEFT JOIN ASSIGNMENT_ATTACHMENT aa ON a.ASSIGNMENT_ID = aa.ASSIGNMENT_ID
       WHERE a.CHAT_ID = :chatId
+        AND ${audienceFilter("ASSIGNMENT", "a.ASSIGNMENT_ID")}
+        AND EXISTS (SELECT 1 FROM CHAT_MEMBER cm WHERE cm.CHAT_ID = a.CHAT_ID
+          AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL)
       ORDER BY a.CREATED_AT DESC, aa.ATTACHMENT_ID ASC
     `;
     const result = await connection.execute(
       sql,
       { chatId, userId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
     const assignmentsMap = new Map();
@@ -424,7 +434,7 @@ export async function handleGetAssignments(req, res, chatId) {
           title: row.TITLE,
           description: row.DESCRIPTION,
           dueDate: row.DUE_DATE,
-          isLocked: row.IS_LOCKED === 'Y',
+          isLocked: row.IS_LOCKED === "Y",
           createdAt: row.CREATED_AT,
           attachments: [],
           userSubmission: row.SUBMISSION_ID
@@ -452,15 +462,15 @@ export async function handleGetAssignments(req, res, chatId) {
       }
     }
 
-    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.writeHead(200, { "Content-Type": "application/json" });
     return res.end(
-      JSON.stringify({ assignments: Array.from(assignmentsMap.values()) })
+      JSON.stringify({ assignments: Array.from(assignmentsMap.values()) }),
     );
   } catch (err) {
-    console.error('Fetch Assignments Error:', err);
+    console.error("Fetch Assignments Error:", err);
     markDatabaseError(res, err);
-    res.writeHead(500, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ error: 'Failed to fetch assignments' }));
+    res.writeHead(500, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Failed to fetch assignments" }));
   } finally {
     if (connection) {
       try {
@@ -470,48 +480,76 @@ export async function handleGetAssignments(req, res, chatId) {
   }
 }
 
-export async function handleCreateAssignment(req, res, chatId) {
+// creates assignment
+export async function handleCreateAssignment(
+  req,
+  res,
+  chatId,
+  { legacyDueDate = false } = {},
+) {
   const userId = req.user?.userId || req.userId;
-  const { title, description, dueDate, attachments } = req.body || {};
+  const { title, description, dueDate, attachments, roleId } = req.body || {};
 
   if (!title) {
-    res.writeHead(400, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ error: 'Title is required' }));
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Title is required" }));
   }
 
   let connection;
   try {
     connection = await getConnection();
     const role = await getUserRole(connection, chatId, userId);
-    if (role !== 'ADMIN' && role !== 'OWNER') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
+    if (role !== "ADMIN" && role !== "OWNER") {
+      res.writeHead(403, { "Content-Type": "application/json" });
       return res.end(
         JSON.stringify({
-          error: 'Only admins or owners can create assignments',
-        })
+          error: "Only admins or owners can create assignments",
+        }),
       );
     }
 
+    const recipients = await resolveAudience(
+      connection,
+      chatId,
+      userId,
+      roleId,
+    );
     const parsedDueDate = dueDate
       ? new Date(dueDate)
-      : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      : legacyDueDate
+        ? null
+        : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    const dueDateValue = legacyDueDate
+      ? "TO_TIMESTAMP(:dueDate, 'YYYY-MM-DD HH24:MI:SS')"
+      : ":dueDate";
 
     const sql = `
       INSERT INTO ASSIGNMENT (CHAT_ID, CREATED_BY, TITLE, DESCRIPTION, DUE_DATE)
-      VALUES (:chatId, :userId, :title, :description, :dueDate)
+      VALUES (:chatId, :userId, :title, :description, ${dueDateValue})
       RETURNING ASSIGNMENT_ID INTO :assignmentId
     `;
 
-    const result = await connection.execute(sql, {
-      chatId,
-      userId,
-      title,
-      description: description || '',
-      dueDate: parsedDueDate,
-      assignmentId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
-    }, { autoCommit: false });
+    const result = await connection.execute(
+      sql,
+      {
+        chatId,
+        userId,
+        title,
+        description: description || "",
+        dueDate: legacyDueDate ? dueDate || null : parsedDueDate,
+        assignmentId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
+      },
+      { autoCommit: false },
+    );
 
     const assignmentId = result.outBinds.assignmentId[0];
+    await saveAudience(
+      connection,
+      chatId,
+      "ASSIGNMENT",
+      assignmentId,
+      recipients,
+    );
 
     if (attachments && Array.isArray(attachments) && attachments.length > 0) {
       const insertAttSql = `
@@ -519,114 +557,97 @@ export async function handleCreateAssignment(req, res, chatId) {
         VALUES (:assignmentId, :fileName, :filePath, :fileType, :fileSize)
       `;
       for (const att of attachments) {
-        const filePath = att.filePath || att.fileUrl || att.url || att.path || '';
+        const filePath =
+          att.filePath || att.fileUrl || att.url || att.path || "";
         if (!filePath) continue;
-        const fileName = att.fileName || att.name || 'Assignment File';
-        await connection.execute(insertAttSql, {
-          assignmentId,
-          fileName,
-          filePath,
-          fileType: normalizeDbFileType(
-            att.fileType || att.mimeType || att.type,
-            fileName
-          ),
-          fileSize: Number(att.fileSize || att.size || 0),
-        }, { autoCommit: false });
+        const fileName = att.fileName || att.name || "Assignment File";
+        await connection.execute(
+          insertAttSql,
+          {
+            assignmentId,
+            fileName,
+            filePath,
+            fileType: normalizeDbFileType(
+              att.fileType || att.mimeType || att.type,
+              fileName,
+            ),
+            fileSize: Number(att.fileSize || att.size || 0),
+          },
+          { autoCommit: false },
+        );
       }
     }
 
     // Also post a big assignment message (with any attached question files) into the group chat
-    const formattedDue = !Number.isNaN(parsedDueDate.getTime())
-      ? parsedDueDate.toLocaleDateString('en-US', {
-          month: 'short',
-          day: 'numeric',
-          year: 'numeric',
-        })
-      : '';
+    const formattedDue =
+      parsedDueDate && !Number.isNaN(parsedDueDate.getTime())
+        ? parsedDueDate.toLocaleDateString("en-US", {
+            month: "short",
+            day: "numeric",
+            year: "numeric",
+          })
+        : "";
 
     const formattedText = `📝 ASSIGNMENT: ${title.trim()}${
-      formattedDue ? `\nDue: ${formattedDue}` : ''
-    }${description?.trim() ? `\n\n${description.trim()}` : ''}`;
+      formattedDue ? `\nDue: ${formattedDue}` : ""
+    }${description?.trim() ? `\n\n${description.trim()}` : ""}`;
 
     const messagePayload = await insertGroupAnnouncementMessage(connection, {
       chatId,
       senderId: userId,
       messageText: formattedText,
+      recipients,
       attachments: attachments || [],
     });
 
-    const { groupName, memberIds } = await getGroupNotificationTargets(
-      connection,
+    const notifications = await saveGroupNotifications(connection, {
       chatId,
-      userId
-    );
+      type: "ASSIGNMENT",
+      recipients,
+      assignmentId,
+      body: formattedDue
+        ? `${title.trim()} (Due: ${formattedDue})`
+        : title.trim(),
+    });
 
     await connection.commit();
 
     // Broadcast live message & pinned banner refresh
     try {
       const io = getIO();
-      io.to(`chat_${chatId}`).emit('receive_message', messagePayload);
+      postRoom(io, chatId, recipients).emit("receive_message", messagePayload);
       await notifyChatListChanged(connection, chatId);
-      io.to(`chat_${chatId}`).emit('group_pinned_update', {
+      postRoom(io, chatId, recipients).emit("group_pinned_update", {
         chatId: Number(chatId),
-        type: 'ASSIGNMENT',
+        type: "ASSIGNMENT",
         id: assignmentId,
         title: title.trim(),
       });
     } catch (socketErr) {
-      console.warn('Assignment socket broadcast warning:', socketErr.message);
+      console.warn("Assignment socket broadcast warning:", socketErr.message);
     }
 
-    // Send in-app + push notifications to all other group members
-    const senderName =
-      messagePayload.SENDER_FULL_NAME ||
-      messagePayload.SENDER_USERNAME ||
-      'Admin';
-    const previewBody = formattedDue
-      ? `📝 Assignment: ${title.trim()} (Due: ${formattedDue})`
-      : `📝 Assignment: ${title.trim()}`;
+    dispatchGroupNotifications(notifications);
 
-    const notifResults = await Promise.allSettled(
-      memberIds.map((memberId) =>
-        createAndSendNotification(null, null, {
-          userId: memberId,
-          type: 'ASSIGNMENT',
-          title: `${senderName} • ${groupName}`,
-          body: previewBody,
-          chatId: Number(chatId),
-          assignmentId: Number(assignmentId),
-        })
-      )
-    );
-
-    notifResults.forEach((r, idx) => {
-      if (r.status === 'rejected') {
-        console.error(
-          `[Assignment Notification Error] memberId=${memberIds[idx]}:`,
-          r.reason
-        );
-      }
-    });
-
-    res.writeHead(201, { 'Content-Type': 'application/json' });
+    res.writeHead(201, { "Content-Type": "application/json" });
     return res.end(
       JSON.stringify({
-        message: 'Assignment created successfully',
+        message: "Assignment created successfully",
         assignmentId,
         chatMessage: messagePayload,
-      })
+      }),
     );
   } catch (err) {
-    console.error('Create Assignment Error:', err);
+    if (respondRoleError(res, err)) return;
+    console.error("Create Assignment Error:", err);
     if (connection) {
       try {
         await connection.rollback();
       } catch (e) {}
     }
     markDatabaseError(res, err);
-    res.writeHead(500, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ error: 'Failed to create assignment' }));
+    res.writeHead(500, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Failed to create assignment" }));
   } finally {
     if (connection) {
       try {
@@ -641,17 +662,19 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
   const body = req.body || {};
 
   const fileUrl = body.fileUrl || body.filePath || body.url || body.file;
-  const fileName = body.fileName || body.name || 'Submission';
+  const fileName = body.fileName || body.name || "Submission";
   const fileType = normalizeDbFileType(
     body.fileType || body.mimeType || body.type,
-    fileName
+    fileName,
   );
   const fileSize = Number(body.fileSize || body.size || 0);
-  const note = body.note || '';
+  const note = body.note || "";
 
   if (!fileUrl) {
-    res.writeHead(400, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ error: 'fileUrl or filePath is required' }));
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(
+      JSON.stringify({ error: "fileUrl or filePath is required" }),
+    );
   }
 
   let connection;
@@ -662,16 +685,16 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
       FROM ASSIGNMENT a
       JOIN CHAT_MEMBER cm ON cm.CHAT_ID = a.CHAT_ID
         AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
-      WHERE a.ASSIGNMENT_ID = :assignmentId`;
+      WHERE a.ASSIGNMENT_ID = :assignmentId AND ${audienceFilter("ASSIGNMENT", "a.ASSIGNMENT_ID")}`;
     const lockRes = await connection.execute(
       checkLockSql,
       { assignmentId, userId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
-    if (lockRes.rows.length === 0 || lockRes.rows[0].IS_LOCKED === 'Y') {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+    if (lockRes.rows.length === 0 || lockRes.rows[0].IS_LOCKED === "Y") {
+      res.writeHead(400, { "Content-Type": "application/json" });
       return res.end(
-        JSON.stringify({ error: 'Assignment is locked or not found' })
+        JSON.stringify({ error: "Assignment is locked or not found" }),
       );
     }
 
@@ -692,45 +715,62 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
         VALUES (:assignmentId, :userId, :fileUrl, :fileName, :fileType, :fileSize, :note)
     `;
 
-    await connection.execute(sql, {
-      assignmentId,
-      userId,
-      fileUrl,
-      fileName,
-      fileType,
-      fileSize,
-      note,
-    }, { autoCommit: false });
+    await connection.execute(
+      sql,
+      {
+        assignmentId,
+        userId,
+        fileUrl,
+        fileName,
+        fileType,
+        fileSize,
+        note,
+      },
+      { autoCommit: false },
+    );
 
     // keep submissions private while acknowledging them in the group timeline
     const assignment = lockRes.rows[0];
+    const recipients = await loadAudience(
+      connection,
+      "ASSIGNMENT",
+      Number(assignmentId),
+      assignment.CHAT_ID,
+    );
     const chatMessage = await insertGroupAnnouncementMessage(connection, {
       chatId: assignment.CHAT_ID,
       senderId: userId,
       messageText: `Submitted assignment: ${assignment.TITLE}`,
-      type: 'TEXT',
+      type: "TEXT",
+      recipients,
     });
     await connection.commit();
     try {
-      getIO().to(`chat_${assignment.CHAT_ID}`).emit('receive_message', chatMessage);
+      postRoom(getIO(), assignment.CHAT_ID, recipients).emit(
+        "receive_message",
+        chatMessage,
+      );
       await notifyChatListChanged(connection, assignment.CHAT_ID);
     } catch (error) {
-      console.warn('Assignment submission broadcast failed:', error.message);
+      console.warn("Assignment submission broadcast failed:", error.message);
     }
-    res.writeHead(201, { 'Content-Type': 'application/json' });
+    res.writeHead(201, { "Content-Type": "application/json" });
     return res.end(
-      JSON.stringify({ message: 'Assignment submitted successfully', chatMessage })
+      JSON.stringify({
+        message: "Assignment submitted successfully",
+        chatMessage,
+      }),
     );
   } catch (err) {
-    console.error('Submit Assignment Error:', err);
+    console.error("Submit Assignment Error:", err);
     if (connection) {
       try {
         await connection.rollback();
       } catch (e) {}
     }
     markDatabaseError(res, err);
-    res.writeHead(500, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ error: 'Failed to submit assignment' }));
+    res.writeHead(500, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Failed to submit assignment" }));
   } finally {
     if (connection) {
       try {
@@ -740,6 +780,7 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
   }
 }
 
+// gets assignment submissions
 export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
   const userId = req.user?.userId || req.userId;
   let connection;
@@ -751,20 +792,21 @@ export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
       FROM ASSIGNMENT a
       JOIN CHAT_MEMBER cm ON a.CHAT_ID = cm.CHAT_ID
       WHERE a.ASSIGNMENT_ID = :assignmentId AND cm.USER_ID = :userId
+        AND cm.LEFT_AT IS NULL AND ${audienceFilter("ASSIGNMENT", "a.ASSIGNMENT_ID")}
     `;
     const authRes = await connection.execute(
       authSql,
       { assignmentId, userId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
     if (
       authRes.rows.length === 0 ||
-      (authRes.rows[0].ROLE !== 'ADMIN' && authRes.rows[0].ROLE !== 'OWNER')
+      (authRes.rows[0].ROLE !== "ADMIN" && authRes.rows[0].ROLE !== "OWNER")
     ) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.writeHead(403, { "Content-Type": "application/json" });
       return res.end(
-        JSON.stringify({ error: 'Only admins or owners can view submissions' })
+        JSON.stringify({ error: "Only admins or owners can view submissions" }),
       );
     }
 
@@ -781,7 +823,7 @@ export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
     const result = await connection.execute(
       sql,
       { assignmentId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
     const submissions = result.rows.map((row) => ({
@@ -798,14 +840,14 @@ export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
       submittedAt: row.SUBMITTED_AT,
     }));
 
-    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.writeHead(200, { "Content-Type": "application/json" });
     return res.end(JSON.stringify({ submissions }));
   } catch (err) {
-    console.error('Fetch Submissions Error:', err);
+    console.error("Fetch Submissions Error:", err);
     markDatabaseError(res, err);
-    res.writeHead(500, { 'Content-Type': 'application/json' });
+    res.writeHead(500, { "Content-Type": "application/json" });
     return res.end(
-      JSON.stringify({ error: 'Failed to fetch assignment submissions' })
+      JSON.stringify({ error: "Failed to fetch assignment submissions" }),
     );
   } finally {
     if (connection) {

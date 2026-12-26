@@ -1,6 +1,7 @@
 import oracledb from "oracledb";
 import { config } from "./env.js";
 
+// oracle connection pool and lifecycle
 console.log("Database configuration:", {
   user: config.DB_USER,
   connectString: config.DB_CONNECT_STRING,
@@ -15,6 +16,7 @@ oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT;
 
 let pool;
 
+// initializes database
 export async function initializeDatabase() {
   try {
     pool = await oracledb.createPool({
@@ -33,6 +35,7 @@ export async function initializeDatabase() {
   }
 }
 
+// gets connection
 export async function getConnection() {
   if (!pool) {
     throw new Error("Database pool has not been initialized.");
@@ -40,6 +43,7 @@ export async function getConnection() {
   return await pool.getConnection();
 }
 
+// closes database
 export async function closeDatabase() {
   try {
     if (pool) {

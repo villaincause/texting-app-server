@@ -8,6 +8,7 @@ if (process.env.CLOUDINARY_CLOUD_NAME) {
   });
 }
 
+// parses cloudinary asset
 export function parseCloudinaryAsset(rawUrl) {
   if (!rawUrl) return null;
 
@@ -40,13 +41,12 @@ export function parseCloudinaryAsset(rawUrl) {
 
   // Cloudinary keeps file extensions on 'raw' assets, but strips them on 'image' and 'video'
   const publicId =
-    resourceType === "raw"
-      ? pathWithExt
-      : pathWithExt.replace(/\.[^./]+$/, "");
+    resourceType === "raw" ? pathWithExt : pathWithExt.replace(/\.[^./]+$/, "");
 
   return { publicId, resourceType };
 }
 
+// deletes cloudinary assets
 export async function destroyCloudinaryAssets(urls = []) {
   const uniqueAssets = new Map();
 

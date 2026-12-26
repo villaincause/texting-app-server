@@ -1,7 +1,9 @@
 import { markDatabaseError } from "./utils/database-error.js";
 import http from "http";
 import oracledb from "oracledb";
-import jwt from "jsonwebtoken";
+import { verifyToken } from "./utils/jwt.js";
+import { authorizeDeviceSession } from "./services/linkedDevices.js";
+import { handleLinkedDeviceRoutes } from "./routes/linkedDevice.routes.js";
 import { config } from "./config/env.js";
 import { initializeDatabase, closeDatabase } from "./config/database.js";
 import { parseJsonBody } from "./utils/body.parser.js";
@@ -17,6 +19,7 @@ import { handleSearchRoutes } from "./routes/search.routes.js";
 import { initializeSocket } from "./socket/socket.js";
 import { startAssignmentReminderScheduler } from "./services/assignment.reminder.js";
 
+// http server startup and request routing
 const PORT = config.PORT;
 
 // Set OracleDB fetchAsString for CLOBs to avoid stream handling issues
@@ -30,7 +33,7 @@ const requestHandler = async (req, res) => {
   res.setHeader("Access-Control-Expose-Headers", "X-Database-Error");
   res.setHeader(
     "Access-Control-Allow-Methods",
-    "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+    "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   );
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
 
@@ -45,15 +48,17 @@ const requestHandler = async (req, res) => {
 
   try {
     // Extract authenticated userId from Bearer JWT token if present
-    const authHeader = req.headers["authorization"];
-    if (authHeader && authHeader.startsWith("Bearer ")) {
-      const token = authHeader.split(" ")[1];
-      try {
-        const decoded = jwt.verify(token, config.JWT_SECRET);
-        req.userId = decoded.userId || decoded.id;
-      } catch (jwtErr) {
-        // Token verification issues can be handled inside specific route handlers or middleware
+    const token = req.headers.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
+    const decoded = token && verifyToken(token);
+    if (decoded) {
+      req.linkedDeviceId = await authorizeDeviceSession(decoded, token, req);
+      if (!req.linkedDeviceId) {
+        res.writeHead(401);
+        return res.end(
+          JSON.stringify({ error: "Linked device session has ended." }),
+        );
       }
+      req.userId = decoded.userId || decoded.id;
     }
 
     // Parse JSON bodies centrally.
@@ -76,12 +81,13 @@ const requestHandler = async (req, res) => {
         JSON.stringify({
           status: "OK",
           message: "Server & DB Pool operational",
-        })
+        }),
       );
     }
 
     // Route Modules Dispatcher
     if (req.url.startsWith("/api/auth")) {
+      if (await handleLinkedDeviceRoutes(req, res, io)) return;
       const handled = await handleAuthRoutes(req, res);
       if (handled) return;
     }
@@ -151,7 +157,7 @@ const requestHandler = async (req, res) => {
       markDatabaseError(res, err);
       res.writeHead(500);
       return res.end(
-        JSON.stringify({ error: err.message || "Internal Server Error" })
+        JSON.stringify({ error: err.message || "Internal Server Error" }),
       );
     }
   }
@@ -172,7 +178,7 @@ async function startServer() {
 
   server.listen(PORT, () => {
     console.log(
-      `Server running in ${config.NODE_ENV || "development"} mode on port ${PORT}`
+      `Server running in ${config.NODE_ENV || "development"} mode on port ${PORT}`,
     );
   });
 }

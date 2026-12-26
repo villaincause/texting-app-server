@@ -1,5 +1,6 @@
 import dotenv from "dotenv";
 
+// server environment configuration
 dotenv.config({ quiet: true });
 
 export const config = {
