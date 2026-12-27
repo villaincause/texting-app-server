@@ -68,6 +68,35 @@ async function findUserByPhoneNumber(phoneNumber) {
   }
 }
 
+// finds login credentials and status for a phone number
+async function findUserForLogin(phoneNumber) {
+  const connection = await getConnection();
+
+  try {
+    const result = await connection.execute(
+      `
+        SELECT USER_ID, PASSWORD_HASH, ACCOUNT_STATUS
+        FROM USERS
+        WHERE PHONE_NUMBER = :phoneNumber
+      `,
+      {
+        phoneNumber,
+      },
+      {
+        outFormat: oracledb.OUT_FORMAT_OBJECT,
+      },
+    );
+
+    return result.rows.length > 0 ? result.rows[0] : null;
+  } finally {
+    try {
+      await connection.close();
+    } catch (closeErr) {
+      console.error("Failed to close DB connection:", closeErr);
+    }
+  }
+}
+
 // Controller Functions
 
 export async function handleCheckPhone(req, res) {
@@ -113,13 +142,37 @@ export async function handleSendOtp(req, res) {
   }
 
   try {
-    const user = await findUserByPhoneNumber(phoneNumber);
-    const userExists = Boolean(user);
-
     if (purpose === OTP_PURPOSES.LOGIN) {
-      if (!userExists) {
+      const password = req.body?.password;
+
+      if (typeof password !== "string" || password.length === 0) {
+        return sendJson(res, 400, {
+          error: "Password is required",
+        });
+      }
+
+      const user = await findUserForLogin(phoneNumber);
+
+      if (!user) {
         return sendJson(res, 200, {
           exists: false,
+        });
+      }
+
+      if (user.ACCOUNT_STATUS !== "ACTIVE") {
+        return sendJson(res, 403, {
+          error: "Account is deactivated or suspended",
+        });
+      }
+
+      // validate password before issuing an otp so wrong credentials fail immediately
+      const isPasswordValid =
+        typeof user.PASSWORD_HASH === "string" &&
+        (await bcrypt.compare(password, user.PASSWORD_HASH));
+
+      if (!isPasswordValid) {
+        return sendJson(res, 401, {
+          error: "Invalid credentials",
         });
       }
 
@@ -130,6 +183,9 @@ export async function handleSendOtp(req, res) {
         message: "OTP sent successfully",
       });
     }
+
+    const user = await findUserByPhoneNumber(phoneNumber);
+    const userExists = Boolean(user);
 
     if (purpose === OTP_PURPOSES.REGISTRATION) {
       if (userExists) {
