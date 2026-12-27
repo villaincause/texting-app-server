@@ -62,11 +62,51 @@ export async function handleCreateOrGetDirectChat(req, res) {
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
+    const blockRes = await connection.execute(
+      `SELECT
+         CASE WHEN EXISTS (
+           SELECT 1 FROM BLOCKED_USER
+           WHERE USER_ID = :userId AND BLOCKED_USER_ID = :recipientId
+         ) THEN 1 ELSE 0 END AS BLOCKED_BY_ME,
+         CASE WHEN EXISTS (
+           SELECT 1 FROM BLOCKED_USER
+           WHERE USER_ID = :recipientId AND BLOCKED_USER_ID = :userId
+         ) THEN 1 ELSE 0 END AS BLOCKED_BY_OTHER
+       FROM DUAL`,
+      { userId, recipientId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+    const blockedByMe = Boolean(blockRes.rows?.[0]?.BLOCKED_BY_ME);
+    const blockedByOther = Boolean(blockRes.rows?.[0]?.BLOCKED_BY_OTHER);
+
+    // allow reopening an existing chat so the user can view history or unblock
     if (existingResult.rows.length > 0) {
       const chatId = existingResult.rows[0].CHAT_ID;
       if (!res.headersSent) {
         res.writeHead(200);
-        return res.end(JSON.stringify({ chatId, isNew: false }));
+        return res.end(
+          JSON.stringify({
+            chatId,
+            isNew: false,
+            blockedByMe,
+            blockedByOther,
+            isBlocked: blockedByMe || blockedByOther,
+          }),
+        );
+      }
+      return;
+    }
+
+    if (blockedByMe || blockedByOther) {
+      if (!res.headersSent) {
+        res.writeHead(403);
+        return res.end(
+          JSON.stringify({
+            error: blockedByMe
+              ? "You blocked this contact. Unblock them to start a chat."
+              : "Cannot start a chat with this user.",
+          }),
+        );
       }
       return;
     }
@@ -203,6 +243,14 @@ export async function handleGetUserChats(req, res) {
         u.PROFILE_PICTURE AS OTHER_PROFILE_PICTURE,
         u.IS_ONLINE AS OTHER_IS_ONLINE,
         u.LAST_SEEN AS OTHER_LAST_SEEN,
+        CASE WHEN c.CHAT_TYPE = 'DIRECT' AND EXISTS (
+          SELECT 1 FROM BLOCKED_USER b
+          WHERE b.USER_ID = :userId AND b.BLOCKED_USER_ID = u.USER_ID
+        ) THEN 1 ELSE 0 END AS BLOCKED_BY_ME,
+        CASE WHEN c.CHAT_TYPE = 'DIRECT' AND EXISTS (
+          SELECT 1 FROM BLOCKED_USER b
+          WHERE b.USER_ID = u.USER_ID AND b.BLOCKED_USER_ID = :userId
+        ) THEN 1 ELSE 0 END AS BLOCKED_BY_OTHER,
         saved.SAVED_NAME AS SAVED_CONTACT_NAME
       FROM CHAT c
       JOIN CHAT_MEMBER cm ON c.CHAT_ID = cm.CHAT_ID
@@ -302,9 +350,18 @@ export async function handleGetUserChats(req, res) {
         row.OTHER_IS_ONLINE === "Y" ||
         row.OTHER_IS_ONLINE === 1 ||
         row.OTHER_IS_ONLINE === true;
+      const blockedByMe = !isGroup && Boolean(row.BLOCKED_BY_ME);
+      const blockedByOther = !isGroup && Boolean(row.BLOCKED_BY_OTHER);
+      const isBlocked = blockedByMe || blockedByOther;
 
       pagedChats.push({
         ...row,
+        BLOCKED_BY_ME: blockedByMe,
+        BLOCKED_BY_OTHER: blockedByOther,
+        IS_BLOCKED: isBlocked,
+        blockedByMe,
+        blockedByOther,
+        isBlocked,
         LAST_MESSAGE_TEXT: decryptedLastMessage || null,
         CHAT_NAME: resolvedName,
         chatId: row.CHAT_ID,

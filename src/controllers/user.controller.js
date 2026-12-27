@@ -2,8 +2,26 @@ import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { config } from "../config/env.js";
 import { getConnection } from "../config/database.js";
+import { getIO } from "../socket/socket.js";
 import { visiblePhoneSql } from "../utils/phonePrivacy.js";
 import { parseProfileUpdate } from "../utils/profileSettings.js";
+
+// notify both participants when block status changes
+function emitBlockUpdated(blockerId, blockedUserId, blocked) {
+  try {
+    const io = getIO();
+    const payload = { blockerId, blockedUserId, blocked };
+    io.to([`user_${blockerId}`, `user_${blockedUserId}`]).emit(
+      "user_block_updated",
+      payload,
+    );
+    io.to([`user_${blockerId}`, `user_${blockedUserId}`]).emit(
+      "chat_list_changed",
+    );
+  } catch (err) {
+    console.warn("Block socket broadcast warning:", err.message);
+  }
+}
 
 // Get Registered Contacts Only (Scoped to current user's CONTACTS so non-contacts are never exposed)
 export async function handleGetAllUsers(req, res) {
@@ -97,7 +115,15 @@ export async function handleGetUserById(req, res, targetUserId) {
 
     const sql = `
       SELECT USER_ID, USERNAME, EMAIL, ${visiblePhoneSql("u", "viewerId")} AS PHONE_NUMBER,
-             FULL_NAME, PROFILE_PICTURE, BIO, ACCOUNT_STATUS, IS_ONLINE, CREATED_AT, LAST_SEEN
+             FULL_NAME, PROFILE_PICTURE, BIO, ACCOUNT_STATUS, IS_ONLINE, CREATED_AT, LAST_SEEN,
+             CASE WHEN EXISTS (
+               SELECT 1 FROM BLOCKED_USER b
+               WHERE b.USER_ID = :viewerId AND b.BLOCKED_USER_ID = u.USER_ID
+             ) THEN 1 ELSE 0 END AS BLOCKED_BY_ME,
+             CASE WHEN EXISTS (
+               SELECT 1 FROM BLOCKED_USER b
+               WHERE b.USER_ID = u.USER_ID AND b.BLOCKED_USER_ID = :viewerId
+             ) THEN 1 ELSE 0 END AS BLOCKED_BY_OTHER
       FROM USERS u
       WHERE USER_ID = :targetUserId
     `;
@@ -134,6 +160,8 @@ export async function handleGetUserById(req, res, targetUserId) {
           bio: user.BIO || null,
           accountStatus: user.ACCOUNT_STATUS,
           isOnline: Boolean(user.IS_ONLINE),
+          blockedByMe: Boolean(user.BLOCKED_BY_ME),
+          blockedByOther: Boolean(user.BLOCKED_BY_OTHER),
           createdAt: formatDate(user.CREATED_AT),
           lastSeen: formatDate(user.LAST_SEEN),
         },
@@ -361,6 +389,9 @@ export async function handleBlockUser(req, res, targetId) {
       { userId, blockedId },
       { autoCommit: true },
     );
+    if (result.rowsAffected) {
+      emitBlockUpdated(userId, blockedId, true);
+    }
     res.writeHead(result.rowsAffected ? 200 : 404);
     return res.end(
       JSON.stringify(
@@ -376,6 +407,87 @@ export async function handleBlockUser(req, res, targetId) {
     markDatabaseError(res, error);
     res.writeHead(500);
     return res.end(JSON.stringify({ error: "Unable to block this user." }));
+  } finally {
+    if (connection) await connection.close().catch(console.error);
+  }
+}
+
+// removes a block placed by the signed-in account
+export async function handleUnblockUser(req, res, targetId) {
+  const userId = Number(req.user.userId);
+  const blockedId = Number(targetId);
+  if (
+    !Number.isSafeInteger(blockedId) ||
+    blockedId <= 0 ||
+    blockedId === userId
+  ) {
+    res.writeHead(400);
+    return res.end(
+      JSON.stringify({ error: "Choose another user to unblock." }),
+    );
+  }
+
+  let connection;
+  try {
+    connection = await getConnection();
+    const result = await connection.execute(
+      `DELETE FROM BLOCKED_USER
+       WHERE USER_ID = :userId AND BLOCKED_USER_ID = :blockedId`,
+      { userId, blockedId },
+      { autoCommit: true },
+    );
+    if (result.rowsAffected) {
+      emitBlockUpdated(userId, blockedId, false);
+    }
+    res.writeHead(200);
+    return res.end(JSON.stringify({ blocked: false }));
+  } catch (error) {
+    console.error("Unblock user failed:", error.message);
+    markDatabaseError(res, error);
+    res.writeHead(500);
+    return res.end(JSON.stringify({ error: "Unable to unblock this user." }));
+  } finally {
+    if (connection) await connection.close().catch(console.error);
+  }
+}
+
+// lists users blocked by the signed-in account
+export async function handleGetBlockedUsers(req, res) {
+  const userId = Number(req.user?.userId);
+  if (!userId) {
+    res.writeHead(401, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Unauthorized" }));
+  }
+
+  let connection;
+  try {
+    connection = await getConnection();
+    const result = await connection.execute(
+      `SELECT u.USER_ID, u.USERNAME, u.FULL_NAME, u.PROFILE_PICTURE
+       FROM BLOCKED_USER b
+       JOIN USERS u ON u.USER_ID = b.BLOCKED_USER_ID
+       WHERE b.USER_ID = :userId
+       ORDER BY NVL(u.FULL_NAME, u.USERNAME) ASC`,
+      { userId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    const blockedUsers = (result.rows || []).map((row) => ({
+      userId: row.USER_ID,
+      username: row.USERNAME,
+      fullName: row.FULL_NAME,
+      profilePicture: row.PROFILE_PICTURE || null,
+    }));
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ blockedUsers }));
+  } catch (error) {
+    console.error("Get blocked users failed:", error.message);
+    markDatabaseError(res, error);
+    res.writeHead(500, { "Content-Type": "application/json" });
+    return res.end(
+      JSON.stringify({ error: "Unable to load blocked contacts." }),
+    );
   } finally {
     if (connection) await connection.close().catch(console.error);
   }

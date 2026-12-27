@@ -168,6 +168,29 @@ const getUserPresence = async (userId) => {
   }
 };
 
+// checks whether either participant in a direct chat has blocked the other
+const isDirectChatBlocked = async (chatId, userId) => {
+  let connection;
+  try {
+    connection = await getConnection();
+    const { rows } = await connection.execute(
+      `SELECT 1 FROM CHAT c
+       JOIN CHAT_MEMBER peer ON peer.CHAT_ID = c.CHAT_ID AND peer.USER_ID <> :userId
+       JOIN BLOCKED_USER b ON
+         (b.USER_ID = :userId AND b.BLOCKED_USER_ID = peer.USER_ID)
+         OR (b.USER_ID = peer.USER_ID AND b.BLOCKED_USER_ID = :userId)
+       WHERE c.CHAT_ID = :chatId AND c.CHAT_TYPE = 'DIRECT'`,
+      { chatId: Number(chatId), userId: Number(userId) },
+    );
+    return rows.length > 0;
+  } catch (error) {
+    console.warn("[Socket] Block check failed:", error.message);
+    return false;
+  } finally {
+    if (connection) await connection.close().catch(() => {});
+  }
+};
+
 // initializes socket
 export const initializeSocket = (server) => {
   io = new Server(server, {
@@ -410,15 +433,20 @@ export const initializeSocket = (server) => {
     });
 
     const typingChats = new Set();
-    const updateTyping = (payload, isTyping) => {
+    const updateTyping = async (payload, isTyping) => {
       const chatId = Number(
         typeof payload === "object" ? payload?.chatId : payload,
       );
       if (
+        !Number.isSafeInteger(chatId) ||
+        chatId <= 0 ||
         !socket.rooms.has(`chat_${chatId}`) ||
         typingChats.has(chatId) === isTyping
       )
         return;
+      if (isTyping && (await isDirectChatBlocked(chatId, userId))) return;
+      if (!socket.connected || !socket.rooms.has(`chat_${chatId}`)) return;
+      if (typingChats.has(chatId) === isTyping) return;
       if (isTyping) typingChats.add(chatId);
       else typingChats.delete(chatId);
       socket.to(`chat_${chatId}`).emit("user_typing", {

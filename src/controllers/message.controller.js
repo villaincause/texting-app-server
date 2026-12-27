@@ -182,29 +182,41 @@ export async function handleSendMessage(req, res) {
     connection = await getConnection();
 
     const memberCheckSql = `
-      SELECT 1 FROM CHAT_MEMBER cm
+      SELECT
+        c.CHAT_TYPE,
+        CASE WHEN c.CHAT_TYPE = 'DIRECT' AND EXISTS (
+          SELECT 1 FROM CHAT_MEMBER peer
+          JOIN BLOCKED_USER b
+            ON b.USER_ID = :senderId AND b.BLOCKED_USER_ID = peer.USER_ID
+          WHERE peer.CHAT_ID = cm.CHAT_ID AND peer.USER_ID <> :senderId
+        ) THEN 1 ELSE 0 END AS BLOCKED_BY_ME,
+        CASE WHEN c.CHAT_TYPE = 'DIRECT' AND EXISTS (
+          SELECT 1 FROM CHAT_MEMBER peer
+          JOIN BLOCKED_USER b
+            ON b.USER_ID = peer.USER_ID AND b.BLOCKED_USER_ID = :senderId
+          WHERE peer.CHAT_ID = cm.CHAT_ID AND peer.USER_ID <> :senderId
+        ) THEN 1 ELSE 0 END AS BLOCKED_BY_OTHER
+      FROM CHAT_MEMBER cm
       JOIN CHAT c ON c.CHAT_ID = cm.CHAT_ID
       WHERE cm.CHAT_ID = :chatId AND cm.USER_ID = :senderId
         AND cm.LEFT_AT IS NULL
-        AND (c.CHAT_TYPE <> 'DIRECT' OR NOT EXISTS (
-          SELECT 1 FROM CHAT_MEMBER peer
-          JOIN BLOCKED_USER b ON
-            (b.USER_ID = :senderId AND b.BLOCKED_USER_ID = peer.USER_ID)
-            OR (b.USER_ID = peer.USER_ID AND b.BLOCKED_USER_ID = :senderId)
-          WHERE peer.CHAT_ID = cm.CHAT_ID AND peer.USER_ID <> :senderId
-        ))
     `;
-    const memberResult = await connection.execute(memberCheckSql, {
-      chatId,
-      senderId,
-    });
+    const memberResult = await connection.execute(
+      memberCheckSql,
+      { chatId, senderId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
 
-    if (memberResult.rows.length === 0) {
+    const membership = memberResult.rows[0];
+    if (!membership || membership.BLOCKED_BY_ME || membership.BLOCKED_BY_OTHER) {
+      const errorMessage = !membership
+        ? "You can't send messages to this chat."
+        : membership.BLOCKED_BY_ME
+          ? "You blocked this contact. Unblock them to send messages."
+          : "You can't send messages to this user.";
       if (!res.headersSent) {
         res.writeHead(403);
-        return res.end(
-          JSON.stringify({ error: "You can't send messages to this chat." }),
-        );
+        return res.end(JSON.stringify({ error: errorMessage }));
       }
       return;
     }

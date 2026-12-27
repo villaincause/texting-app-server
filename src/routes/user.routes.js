@@ -5,6 +5,8 @@ import {
   handleUpdateProfile,
   handleGetUserById,
   handleBlockUser,
+  handleUnblockUser,
+  handleGetBlockedUsers,
   handleGetAllUsers, // <-- Add this controller function
 } from "../controllers/user.controller.js";
 
@@ -28,6 +30,21 @@ export async function handleUserRoutes(req, res) {
   const block = pathname.match(/^\/api\/user\/(\d+)\/block\/?$/);
   if (block && req.method === "POST") {
     await handleBlockUser(req, res, block[1]);
+    return true;
+  }
+  if (block && req.method === "DELETE") {
+    await handleUnblockUser(req, res, block[1]);
+    return true;
+  }
+
+  if (
+    req.method === "GET" &&
+    (pathname === "/api/user/blocked" ||
+      pathname === "/api/user/blocked/" ||
+      pathname === "/api/users/blocked" ||
+      pathname === "/api/users/blocked/")
+  ) {
+    await handleGetBlockedUsers(req, res);
     return true;
   }
 
