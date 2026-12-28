@@ -5,6 +5,7 @@ import { config } from "../config/env.js";
 import { getIO, getUserSockets } from "../socket/socket.js";
 import { createTaskLimiter } from "../utils/taskLimiter.js";
 import { buildExpoPushMessage } from "../utils/expoPushMessage.js";
+import { decodeChatMessageText } from "../utils/wallpaperActivity.js";
 
 const scheduleNotification = createTaskLimiter(3, 500);
 const scheduleGroupDelivery = createTaskLimiter(2);
@@ -35,8 +36,10 @@ export async function saveGroupNotifications(
   },
 ) {
   const { rows: members } = await conn.execute(
-    `SELECT cm.USER_ID, c.TITLE
-     FROM CHAT_MEMBER cm JOIN CHAT c ON c.CHAT_ID = cm.CHAT_ID
+    `SELECT cm.USER_ID, c.TITLE, gm.GROUP_TYPE
+     FROM CHAT_MEMBER cm
+     JOIN CHAT c ON c.CHAT_ID = cm.CHAT_ID
+     LEFT JOIN GROUP_METADATA gm ON gm.CHAT_ID = cm.CHAT_ID
      WHERE cm.CHAT_ID = :chatId AND cm.LEFT_AT IS NULL`,
     { chatId },
     { autoCommit: false, outFormat: oracledb.OUT_FORMAT_OBJECT },
@@ -46,12 +49,13 @@ export async function saveGroupNotifications(
     : members;
   if (!rows.length) return [];
 
+  const safeBody = typeof body === "string" ? decodeChatMessageText(body) : body;
   // save the notification for every active member in the same transaction as the post
   const inserts = rows.map((row) => ({
     userId: row.USER_ID,
     type,
     title: fitNotificationText(row.TITLE || "Group Chat", 100),
-    body: fitNotificationText(body, 1000),
+    body: fitNotificationText(safeBody, 1000),
     chatId: Number(chatId),
     noticeId,
     assignmentId,
@@ -79,6 +83,7 @@ export async function saveGroupNotifications(
   );
   return inserts.map((entry, index) => ({
     ...entry,
+    groupType: rows[index]?.GROUP_TYPE || null,
     notificationId: result.outBinds[index].notifId[0],
     createdAt: result.outBinds[index].createdAt[0],
     isRead: "N",
@@ -328,8 +333,13 @@ async function deliverNotification(
   }));
 
   if (devices.length > 0) {
+    const safePushBody =
+      typeof notificationPayload.body === "string"
+        ? decodeChatMessageText(notificationPayload.body)
+        : notificationPayload.body;
     sendExpoPushNotifications(devices, {
       ...notificationPayload,
+      body: safePushBody,
       senderProfilePicture,
       categoryId: chatId && type === "MESSAGE" ? "CHAT_MESSAGE" : "GENERAL",
     }).catch((error) =>

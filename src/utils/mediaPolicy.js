@@ -67,23 +67,49 @@ const formats = {
 };
 
 export const mediaLimits = {
-  image: 5 * MiB,
+  image: 12 * MiB,
   video: 25 * MiB,
   audio: 12 * MiB,
   document: 12 * MiB,
 };
 
+const safeImageSubtypes = new Set([
+  "jpeg",
+  "jpg",
+  "png",
+  "webp",
+  "gif",
+  "heic",
+  "heif",
+  "bmp",
+  "avif",
+  "tiff",
+  "tif",
+]);
+
 // classifies media
 export function classifyMedia(fileName, mimeType) {
-  const extension = fileName.toLowerCase().split(".").pop();
-  const mime = mimeType.toLowerCase().split(";")[0];
-  const family = mime.split("/")[0];
+  const rawName = String(fileName || "").trim();
+  const hasExtension = rawName.includes(".");
+  const extension = hasExtension
+    ? rawName.toLowerCase().split(".").pop().trim()
+    : "";
+  const mime = String(mimeType || "").toLowerCase().split(";")[0].trim();
+  const [family, subtype = ""] = mime.split("/");
   if (["image", "video", "audio"].includes(family)) {
-    return formats[family].includes(extension) ? family : null;
+    if (extension && formats[family].includes(extension)) return family;
+    // allow valid image/* mime when picker/uri leaf lacks a filename extension
+    if (family === "image" && !extension && safeImageSubtypes.has(subtype)) {
+      return "image";
+    }
+    return null;
   }
   if (!mime || mime === "application/octet-stream") {
     return (
-      Object.keys(formats).find((kind) => formats[kind].includes(extension)) ??
+      (extension &&
+        Object.keys(formats).find((kind) =>
+          formats[kind].includes(extension),
+        )) ||
       null
     );
   }

@@ -56,9 +56,9 @@ Set `EXPO_PUBLIC_API_URL=http://YOUR_SERVER_IP:5000` in the frontend environment
 
 ### Oracle schema and migrations
 
-**Fresh database.** Run [`schema.sql`](schema.sql) once, connected as the application schema owner. If you use SQL*Plus, put `COMMIT;` and the following `ALTER TABLE LINKED_DEVICE` on separate lines in your working copy of the script before executing it. The snapshot includes the changes in the migration list below.
+**Fresh database.** Run [`schema.sql`](schema.sql) once, connected as the application schema owner. The snapshot includes the changes in the migration list below.
 
-**Existing database.** Check the schema against the migrations and apply only missing changes in the order shown. Apply them before starting the updated server. These scripts contain direct Oracle DDL, and the server has no automatic migration runner.
+**Existing database.** Check the schema against the migrations and apply only missing changes in the order shown. Apply them before starting the updated server. Migrations are manual Oracle DDL scripts, and the server has no automatic migration runner.
 
 | Migration | Schema change |
 | --- | --- |
@@ -70,6 +70,7 @@ Set `EXPO_PUBLIC_API_URL=http://YOUR_SERVER_IP:5000` in the frontend environment
 | [`20261226_linked_devices.sql`](migrations/20261226_linked_devices.sql) | Linked-device records and push-token associations |
 | [`20261226_notification_notice_id.sql`](migrations/20261226_notification_notice_id.sql) | Notification-to-notice references |
 | [`20261227_device_sessions_and_notification_mute.sql`](migrations/20261227_device_sessions_and_notification_mute.sql) | Session revocation, device details, and account-wide notification mute |
+| [`20261228_assignment_attachments_and_file_type_sync.sql`](migrations/20261228_assignment_attachments_and_file_type_sync.sql) | Idempotent `ASSIGNMENT_ATTACHMENT` table and `FILE_TYPE VARCHAR2(150)` widening |
 
 ### Environment variables
 

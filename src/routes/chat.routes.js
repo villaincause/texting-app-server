@@ -19,8 +19,11 @@ import {
   handleCreateNotice,
   handleGetAssignments,
   handleCreateAssignment,
+  handleUpdateAssignment,
+  handleDeleteAssignment,
   handleSubmitAssignment,
   handleGetAssignmentSubmissions,
+  handleRejectSubmission,
 } from "../controllers/info.controller.js";
 
 // routes chat requests to their handlers
@@ -46,7 +49,11 @@ export async function handleChatRoutes(req, res) {
   );
   if (
     roles &&
-    (roles[3] ? req.method === "PATCH" : ["GET", "POST"].includes(req.method))
+    (roles[3]
+      ? roles[2]
+        ? req.method === "PATCH"
+        : ["PATCH", "DELETE"].includes(req.method)
+      : ["GET", "POST"].includes(req.method))
   ) {
     await handleGroupRoles(
       req,
@@ -159,6 +166,32 @@ export async function handleChatRoutes(req, res) {
       await handleCreateAssignment(req, res, chatId);
       return true;
     }
+  }
+
+  const assignmentByIdMatch = pathname.match(/^\/api\/assignments\/(\d+)\/?$/);
+  if (assignmentByIdMatch) {
+    const assignmentId = Number(assignmentByIdMatch[1]);
+    if (req.method === "PATCH") {
+      await handleUpdateAssignment(req, res, assignmentId);
+      return true;
+    }
+    if (req.method === "DELETE") {
+      await handleDeleteAssignment(req, res, assignmentId);
+      return true;
+    }
+  }
+
+  const rejectSubmissionMatch = pathname.match(
+    /^\/api\/assignments\/(\d+)\/submissions\/(\d+)\/reject\/?$/,
+  );
+  if (rejectSubmissionMatch && req.method === "POST") {
+    await handleRejectSubmission(
+      req,
+      res,
+      Number(rejectSubmissionMatch[1]),
+      Number(rejectSubmissionMatch[2]),
+    );
+    return true;
   }
 
   const submissionsMatch = pathname.match(

@@ -5,7 +5,7 @@ import cloudinary from "../config/cloudinary.js";
 import { config } from "../config/env.js";
 import { resolveByteRange, sliceByteStream } from "../utils/mediaRange.js";
 
-const MAX_IMAGE_SIZE = 5 * 1024 * 1024; // 5 MB
+const MAX_IMAGE_SIZE = 12 * 1024 * 1024; // 12 MB
 
 const ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
@@ -236,7 +236,7 @@ export const handleUploadProfilePicture = async (req, res) => {
       return res.end(
         JSON.stringify({
           success: false,
-          message: "Image must be 5 MB or smaller.",
+          message: "Image must be 12 MB or smaller.",
         }),
       );
     }

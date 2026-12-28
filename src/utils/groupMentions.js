@@ -13,7 +13,7 @@ export function findGroupMentions(text, members, senderId) {
     if (USERNAME) usernames.set(USERNAME.toLowerCase(), USER_ID);
     const name = FULL_NAME?.trim().toLowerCase();
     if (name) names.set(name, names.has(name) ? null : USER_ID);
-    if (ROLE === "OWNER" || ROLE === "ADMIN") admins.push(USER_ID);
+    if (ROLE === "ADMIN") admins.push(USER_ID);
   }
 
   // reserve the role tag before considering longer names that start with it

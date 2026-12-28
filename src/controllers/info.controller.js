@@ -1,5 +1,7 @@
 import {
   audienceFilter,
+  getMemberPermissions,
+  GroupRoleError,
   loadAudience,
   postRoom,
   resolveAudience,
@@ -14,8 +16,23 @@ import {
   saveGroupNotifications,
 } from "../services/notification.service.js";
 import { getIO, notifyChatListChanged } from "../socket/socket.js";
-import { encryptText } from "../utils/encryption.js";
+import {
+  destroyCloudinaryAssets,
+  parseCloudinaryAsset,
+} from "../utils/cloudinary.delete.js";
+import { decryptText, encryptText } from "../utils/encryption.js";
 import { fitGroupTimelineMessage } from "../utils/group-timeline.js";
+import { getWorkTerm } from "../utils/groupTerminology.js";
+
+// reads WORK vs STUDY group type for terminology labels
+async function getGroupType(connection, chatId) {
+  const result = await connection.execute(
+    `SELECT GROUP_TYPE FROM GROUP_METADATA WHERE CHAT_ID = :chatId`,
+    { chatId },
+    { outFormat: oracledb.OUT_FORMAT_OBJECT },
+  );
+  return result.rows[0]?.GROUP_TYPE || "STUDY";
+}
 
 // Helper function to check user role in a chat
 async function getUserRole(connection, chatId, userId) {
@@ -272,10 +289,10 @@ export async function handleCreateNotice(req, res, chatId) {
   try {
     connection = await getConnection();
     const role = await getUserRole(connection, chatId, userId);
-    if (role !== "ADMIN" && role !== "OWNER") {
+    if (role !== "ADMIN") {
       res.writeHead(403, { "Content-Type": "application/json" });
       return res.end(
-        JSON.stringify({ error: "Only admins or owners can create notices" }),
+        JSON.stringify({ error: "Only admins can create notices" }),
       );
     }
 
@@ -401,14 +418,306 @@ export async function handleCreateNotice(req, res, chatId) {
 // ASSIGNMENTS & SUBMISSIONS
 // ---------------------------------------------------------
 
+const VALID_SUBMISSION_VISIBILITIES = new Set([
+  "CREATOR_ONLY",
+  "SELECTED_ROLES",
+  "ROLE_DEFAULT",
+]);
+const DECRYPT_FAILURE_SENTINEL = "[Encrypted content unavailable]";
+
+// evaluates whether a member can view submissions under assignment visibility rules
+export function evaluateSubmissionVisibility({
+  visibility,
+  createdBy,
+  userId,
+  memberRole,
+  canViewSubmissionsPerm = false,
+  viewerRoleIds = [],
+  memberRoleIds = [],
+}) {
+  if (createdBy != null && Number(createdBy) === Number(userId)) return true;
+  const mode = VALID_SUBMISSION_VISIBILITIES.has(visibility)
+    ? visibility
+    : "ROLE_DEFAULT";
+  if (mode === "CREATOR_ONLY") return false;
+  if (memberRole === "ADMIN") return true;
+  if (mode === "SELECTED_ROLES") {
+    if (!viewerRoleIds.length || !memberRoleIds.length) return false;
+    const allowed = new Set(viewerRoleIds.map(Number));
+    return memberRoleIds.some((id) => allowed.has(Number(id)));
+  }
+  return Boolean(canViewSubmissionsPerm);
+}
+
+// loads all custom role ids assigned to a member in a group
+async function loadMemberRoleIds(connection, chatId, userId) {
+  const { rows } = await connection.execute(
+    `SELECT ROLE_ID FROM CHAT_MEMBER_ROLE WHERE CHAT_ID = :chatId AND USER_ID = :userId`,
+    { chatId, userId },
+    { outFormat: oracledb.OUT_FORMAT_OBJECT },
+  );
+  return rows.map((r) => Number(r.ROLE_ID));
+}
+
+// loads viewer role ids grouped by assignment id
+async function loadViewerRoleIdsMap(connection, assignmentIds) {
+  const map = new Map();
+  if (!assignmentIds.length) return map;
+  const binds = {};
+  const placeholders = assignmentIds.map((id, i) => {
+    const key = `a${i}`;
+    binds[key] = Number(id);
+    return `:${key}`;
+  });
+  const { rows } = await connection.execute(
+    `SELECT ASSIGNMENT_ID, ROLE_ID FROM ASSIGNMENT_SUBMISSION_VIEWER
+     WHERE ASSIGNMENT_ID IN (${placeholders.join(", ")})`,
+    binds,
+    { outFormat: oracledb.OUT_FORMAT_OBJECT },
+  );
+  for (const row of rows) {
+    const aid = Number(row.ASSIGNMENT_ID);
+    if (!map.has(aid)) map.set(aid, []);
+    map.get(aid).push(Number(row.ROLE_ID));
+  }
+  return map;
+}
+
+// loads total submission counts grouped by assignment id
+async function loadSubmissionCountMap(connection, assignmentIds) {
+  const map = new Map();
+  if (!assignmentIds.length) return map;
+  const binds = {};
+  const placeholders = assignmentIds.map((id, i) => {
+    const key = `a${i}`;
+    binds[key] = Number(id);
+    return `:${key}`;
+  });
+  const { rows } = await connection.execute(
+    `SELECT ASSIGNMENT_ID, COUNT(*) AS CNT FROM ASSIGNMENT_SUBMISSION
+     WHERE ASSIGNMENT_ID IN (${placeholders.join(", ")})
+     GROUP BY ASSIGNMENT_ID`,
+    binds,
+    { outFormat: oracledb.OUT_FORMAT_OBJECT },
+  );
+  for (const row of rows) {
+    map.set(Number(row.ASSIGNMENT_ID), Number(row.CNT));
+  }
+  return map;
+}
+
+// shared db-backed check for whether a user may view submissions for an assignment
+export async function canViewAssignmentSubmissions(
+  connection,
+  { chatId, assignmentId, userId, memberRole, createdBy, submissionVisibility },
+) {
+  if (createdBy != null && Number(createdBy) === Number(userId)) return true;
+  const mode = VALID_SUBMISSION_VISIBILITIES.has(submissionVisibility)
+    ? submissionVisibility
+    : "ROLE_DEFAULT";
+  if (mode === "CREATOR_ONLY") return false;
+  if (memberRole === "ADMIN") return true;
+  if (mode === "SELECTED_ROLES") {
+    const [viewerRoleIds, memberRoleIds] = await Promise.all([
+      loadViewerRoleIdsMap(connection, [assignmentId]).then(
+        (m) => m.get(Number(assignmentId)) || [],
+      ),
+      loadMemberRoleIds(connection, chatId, userId),
+    ]);
+    return evaluateSubmissionVisibility({
+      visibility: mode,
+      createdBy,
+      userId,
+      memberRole,
+      viewerRoleIds,
+      memberRoleIds,
+    });
+  }
+  const perms = await getMemberPermissions(
+    connection,
+    chatId,
+    userId,
+    memberRole,
+  );
+  return evaluateSubmissionVisibility({
+    visibility: mode,
+    createdBy,
+    userId,
+    memberRole,
+    canViewSubmissionsPerm: perms?.canViewSubmissions,
+  });
+}
+
+// parses and validates assignment configuration fields with optional existing row defaults
+function parseAssignmentConfig(body = {}, existing = null) {
+  const parseBool = (key, defaultVal) => {
+    const raw = body[key];
+    if (raw === undefined) return defaultVal;
+    if (typeof raw !== "boolean") {
+      throw new GroupRoleError(400, `${key} must be a boolean.`);
+    }
+    return raw;
+  };
+
+  const allowLate = parseBool(
+    "allowLate",
+    existing ? existing.ALLOW_LATE === "Y" : true,
+  );
+  const requireId = parseBool(
+    "requireId",
+    existing ? existing.REQUIRE_SUBMITTER_ID === "Y" : false,
+  );
+  const requireSection = parseBool(
+    "requireSection",
+    existing ? existing.REQUIRE_SECTION === "Y" : false,
+  );
+  const requireDepartment = parseBool(
+    "requireDepartment",
+    existing ? existing.REQUIRE_DEPARTMENT === "Y" : false,
+  );
+
+  let submissionVisibility = existing
+    ? existing.SUBMISSION_VISIBILITY || "ROLE_DEFAULT"
+    : "ROLE_DEFAULT";
+  if (body.submissionVisibility !== undefined) {
+    if (
+      typeof body.submissionVisibility !== "string" ||
+      !VALID_SUBMISSION_VISIBILITIES.has(body.submissionVisibility)
+    ) {
+      throw new GroupRoleError(
+        400,
+        "submissionVisibility must be CREATOR_ONLY, SELECTED_ROLES, or ROLE_DEFAULT.",
+      );
+    }
+    submissionVisibility = body.submissionVisibility;
+  }
+
+  let viewerRoleIdsProvided = false;
+  let viewerRoleIds = [];
+  if (body.viewerRoleIds !== undefined) {
+    viewerRoleIdsProvided = true;
+    if (!Array.isArray(body.viewerRoleIds)) {
+      throw new GroupRoleError(400, "viewerRoleIds must be an array.");
+    }
+    const seen = new Set();
+    for (const rawId of body.viewerRoleIds) {
+      const id = Number(rawId);
+      if (!Number.isSafeInteger(id) || id < 1) {
+        throw new GroupRoleError(
+          400,
+          "viewerRoleIds must contain valid positive role IDs.",
+        );
+      }
+      if (!seen.has(id)) {
+        seen.add(id);
+        viewerRoleIds.push(id);
+      }
+    }
+  }
+
+  return {
+    allowLate,
+    requireId,
+    requireSection,
+    requireDepartment,
+    submissionVisibility,
+    viewerRoleIds,
+    viewerRoleIdsProvided,
+  };
+}
+
+// validates that all viewer role ids exist in the target group
+async function validateViewerRoleIds(connection, chatId, roleIds) {
+  if (!roleIds.length) return;
+  const binds = { chatId };
+  const placeholders = roleIds.map((id, i) => {
+    const key = `r${i}`;
+    binds[key] = Number(id);
+    return `:${key}`;
+  });
+  const { rows } = await connection.execute(
+    `SELECT ROLE_ID FROM GROUP_ROLE
+     WHERE CHAT_ID = :chatId AND ROLE_ID IN (${placeholders.join(", ")})`,
+    binds,
+    { outFormat: oracledb.OUT_FORMAT_OBJECT },
+  );
+  if (rows.length !== roleIds.length) {
+    throw new GroupRoleError(
+      400,
+      "One or more viewer roles do not belong to this group.",
+    );
+  }
+}
+
+// replaces assignment submission viewer role mappings inside the active transaction
+async function replaceViewerRoles(connection, chatId, assignmentId, roleIds) {
+  await connection.execute(
+    `DELETE FROM ASSIGNMENT_SUBMISSION_VIEWER WHERE ASSIGNMENT_ID = :assignmentId`,
+    { assignmentId },
+    { autoCommit: false },
+  );
+  if (roleIds.length > 0) {
+    await connection.executeMany(
+      `INSERT INTO ASSIGNMENT_SUBMISSION_VIEWER (ASSIGNMENT_ID, ROLE_ID, CHAT_ID)
+       VALUES (:assignmentId, :roleId, :chatId)`,
+      roleIds.map((roleId) => ({ assignmentId, roleId, chatId })),
+      { autoCommit: false },
+    );
+  }
+}
+
+// replaces assignment attachment rows inside the active transaction
+async function insertAssignmentAttachments(
+  connection,
+  assignmentId,
+  attachments,
+) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return;
+  const insertAttSql = `
+    INSERT INTO ASSIGNMENT_ATTACHMENT (ASSIGNMENT_ID, FILE_NAME, FILE_PATH, FILE_TYPE, FILE_SIZE)
+    VALUES (:assignmentId, :fileName, :filePath, :fileType, :fileSize)
+  `;
+  for (const att of attachments) {
+    const filePath = att.filePath || att.fileUrl || att.url || att.path || "";
+    if (!filePath) continue;
+    const fileName = att.fileName || att.name || "Assignment File";
+    await connection.execute(
+      insertAttSql,
+      {
+        assignmentId,
+        fileName,
+        filePath,
+        fileType: normalizeDbFileType(
+          att.fileType || att.mimeType || att.type,
+          fileName,
+        ),
+        fileSize: Number(att.fileSize || att.size || 0),
+      },
+      { autoCommit: false },
+    );
+  }
+}
+
+// decrypts a stored url when encrypted with enc:v1:
+function unwrapStoredUrl(raw) {
+  if (!raw) return "";
+  const decrypted = decryptText(String(raw));
+  if (!decrypted || decrypted === DECRYPT_FAILURE_SENTINEL) return "";
+  return decrypted.trim();
+}
+
 export async function handleGetAssignments(req, res, chatId) {
   const userId = req.user?.userId || req.userId;
   let connection;
   try {
     connection = await getConnection();
     const sql = `
-      SELECT a.ASSIGNMENT_ID, a.TITLE, a.DESCRIPTION, a.DUE_DATE, a.IS_LOCKED, a.CREATED_AT,
+      SELECT a.ASSIGNMENT_ID, a.CREATED_BY, a.TITLE, a.DESCRIPTION, a.DUE_DATE, a.IS_LOCKED,
+             a.CREATED_AT, a.ALLOW_LATE, a.REQUIRE_SUBMITTER_ID, a.REQUIRE_SECTION,
+             a.REQUIRE_DEPARTMENT, a.SUBMISSION_VISIBILITY,
              s.SUBMISSION_ID, s.FILE_URL, s.FILE_NAME, s.SUBMITTED_AT, s.NOTE,
+             s.SUBMITTED_IDENTIFIER, s.SUBMITTED_SECTION, s.SUBMITTED_DEPARTMENT,
+             s.STATUS, s.REJECTION_NOTE, s.MESSAGE_ID,
              aa.ATTACHMENT_ID, aa.FILE_NAME AS ATT_FILE_NAME, aa.FILE_PATH AS ATT_FILE_PATH,
              aa.FILE_TYPE AS ATT_FILE_TYPE, aa.FILE_SIZE AS ATT_FILE_SIZE
       FROM ASSIGNMENT a
@@ -431,11 +740,20 @@ export async function handleGetAssignments(req, res, chatId) {
       if (!assignmentsMap.has(row.ASSIGNMENT_ID)) {
         assignmentsMap.set(row.ASSIGNMENT_ID, {
           assignmentId: row.ASSIGNMENT_ID,
+          createdBy: row.CREATED_BY,
           title: row.TITLE,
           description: row.DESCRIPTION,
           dueDate: row.DUE_DATE,
           isLocked: row.IS_LOCKED === "Y",
           createdAt: row.CREATED_AT,
+          allowLate: row.ALLOW_LATE !== "N",
+          requireId: row.REQUIRE_SUBMITTER_ID === "Y",
+          requireSection: row.REQUIRE_SECTION === "Y",
+          requireDepartment: row.REQUIRE_DEPARTMENT === "Y",
+          submissionVisibility: row.SUBMISSION_VISIBILITY || "ROLE_DEFAULT",
+          viewerRoleIds: [],
+          submissionCount: 0,
+          canViewSubmissions: false,
           attachments: [],
           userSubmission: row.SUBMISSION_ID
             ? {
@@ -445,6 +763,12 @@ export async function handleGetAssignments(req, res, chatId) {
                 fileName: row.FILE_NAME,
                 submittedAt: row.SUBMITTED_AT,
                 note: row.NOTE,
+                submittedIdentifier: row.SUBMITTED_IDENTIFIER || null,
+                submittedSection: row.SUBMITTED_SECTION || null,
+                submittedDepartment: row.SUBMITTED_DEPARTMENT || null,
+                status: row.STATUS || "SUBMITTED",
+                rejectionNote: row.REJECTION_NOTE || null,
+                messageId: row.MESSAGE_ID || null,
               }
             : null,
         });
@@ -462,9 +786,46 @@ export async function handleGetAssignments(req, res, chatId) {
       }
     }
 
+    const assignmentIds = Array.from(assignmentsMap.keys());
+    if (assignmentIds.length > 0) {
+      const [memberRole, viewerRoleIdsMap, submissionCountMap] =
+        await Promise.all([
+          getUserRole(connection, chatId, userId),
+          loadViewerRoleIdsMap(connection, assignmentIds),
+          loadSubmissionCountMap(connection, assignmentIds),
+        ]);
+      const [perms, memberRoleIds] = await Promise.all([
+        memberRole
+          ? getMemberPermissions(connection, chatId, userId, memberRole)
+          : Promise.resolve(null),
+        memberRole === "ADMIN"
+          ? Promise.resolve([])
+          : loadMemberRoleIds(connection, chatId, userId),
+      ]);
+
+      for (const [aid, item] of assignmentsMap.entries()) {
+        const viewerRoleIds = viewerRoleIdsMap.get(Number(aid)) || [];
+        item.viewerRoleIds = viewerRoleIds;
+        item.submissionCount = submissionCountMap.get(Number(aid)) || 0;
+        item.canViewSubmissions = evaluateSubmissionVisibility({
+          visibility: item.submissionVisibility,
+          createdBy: item.createdBy,
+          userId,
+          memberRole,
+          canViewSubmissionsPerm: perms?.canViewSubmissions,
+          viewerRoleIds,
+          memberRoleIds,
+        });
+      }
+    }
+
+    const groupType = await getGroupType(connection, chatId);
     res.writeHead(200, { "Content-Type": "application/json" });
     return res.end(
-      JSON.stringify({ assignments: Array.from(assignmentsMap.values()) }),
+      JSON.stringify({
+        assignments: Array.from(assignmentsMap.values()),
+        groupType,
+      }),
     );
   } catch (err) {
     console.error("Fetch Assignments Error:", err);
@@ -488,44 +849,89 @@ export async function handleCreateAssignment(
   { legacyDueDate = false } = {},
 ) {
   const userId = req.user?.userId || req.userId;
-  const { title, description, dueDate, attachments, roleId } = req.body || {};
+  const body = req.body || {};
+  const { title, description, dueDate, attachments, roleId, audienceRoleId } =
+    body;
 
-  if (!title) {
+  if (!title || !String(title).trim()) {
     res.writeHead(400, { "Content-Type": "application/json" });
     return res.end(JSON.stringify({ error: "Title is required" }));
   }
 
+  let config;
+  try {
+    config = parseAssignmentConfig(body);
+  } catch (err) {
+    if (respondRoleError(res, err)) return;
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: err.message }));
+  }
+
+  const resolvedRoleId =
+    audienceRoleId !== undefined ? audienceRoleId : roleId;
+  const normalizedAudienceRoleId =
+    resolvedRoleId == null
+      ? null
+      : typeof resolvedRoleId === "string" && /^\d+$/.test(resolvedRoleId.trim())
+        ? Number(resolvedRoleId.trim())
+        : resolvedRoleId;
+
   let connection;
   try {
     connection = await getConnection();
+    const groupType = await getGroupType(connection, chatId);
+    const term = getWorkTerm(groupType);
     const role = await getUserRole(connection, chatId, userId);
-    if (role !== "ADMIN" && role !== "OWNER") {
+    const perms = role
+      ? await getMemberPermissions(connection, chatId, userId, role)
+      : null;
+    if (role !== "ADMIN" && !perms?.canManageTasks) {
       res.writeHead(403, { "Content-Type": "application/json" });
       return res.end(
         JSON.stringify({
-          error: "Only admins or owners can create assignments",
+          error: `Only admins can create ${term.lowerPlural}`,
         }),
       );
+    }
+
+    if (config.viewerRoleIds.length > 0) {
+      await validateViewerRoleIds(connection, chatId, config.viewerRoleIds);
     }
 
     const recipients = await resolveAudience(
       connection,
       chatId,
       userId,
-      roleId,
+      normalizedAudienceRoleId,
     );
     const parsedDueDate = dueDate
       ? new Date(dueDate)
       : legacyDueDate
         ? null
         : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    if (
+      !legacyDueDate &&
+      parsedDueDate &&
+      Number.isNaN(parsedDueDate.getTime())
+    ) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "Invalid dueDate" }));
+    }
     const dueDateValue = legacyDueDate
       ? "TO_TIMESTAMP(:dueDate, 'YYYY-MM-DD HH24:MI:SS')"
       : ":dueDate";
 
     const sql = `
-      INSERT INTO ASSIGNMENT (CHAT_ID, CREATED_BY, TITLE, DESCRIPTION, DUE_DATE)
-      VALUES (:chatId, :userId, :title, :description, ${dueDateValue})
+      INSERT INTO ASSIGNMENT (
+        CHAT_ID, CREATED_BY, TITLE, DESCRIPTION, DUE_DATE,
+        ALLOW_LATE, REQUIRE_SUBMITTER_ID, REQUIRE_SECTION,
+        REQUIRE_DEPARTMENT, SUBMISSION_VISIBILITY
+      )
+      VALUES (
+        :chatId, :userId, :title, :description, ${dueDateValue},
+        :allowLate, :requireId, :requireSection,
+        :requireDepartment, :submissionVisibility
+      )
       RETURNING ASSIGNMENT_ID INTO :assignmentId
     `;
 
@@ -534,9 +940,14 @@ export async function handleCreateAssignment(
       {
         chatId,
         userId,
-        title,
+        title: String(title).trim(),
         description: description || "",
         dueDate: legacyDueDate ? dueDate || null : parsedDueDate,
+        allowLate: config.allowLate ? "Y" : "N",
+        requireId: config.requireId ? "Y" : "N",
+        requireSection: config.requireSection ? "Y" : "N",
+        requireDepartment: config.requireDepartment ? "Y" : "N",
+        submissionVisibility: config.submissionVisibility,
         assignmentId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
       },
       { autoCommit: false },
@@ -551,32 +962,19 @@ export async function handleCreateAssignment(
       recipients,
     );
 
-    if (attachments && Array.isArray(attachments) && attachments.length > 0) {
-      const insertAttSql = `
-        INSERT INTO ASSIGNMENT_ATTACHMENT (ASSIGNMENT_ID, FILE_NAME, FILE_PATH, FILE_TYPE, FILE_SIZE)
-        VALUES (:assignmentId, :fileName, :filePath, :fileType, :fileSize)
-      `;
-      for (const att of attachments) {
-        const filePath =
-          att.filePath || att.fileUrl || att.url || att.path || "";
-        if (!filePath) continue;
-        const fileName = att.fileName || att.name || "Assignment File";
-        await connection.execute(
-          insertAttSql,
-          {
-            assignmentId,
-            fileName,
-            filePath,
-            fileType: normalizeDbFileType(
-              att.fileType || att.mimeType || att.type,
-              fileName,
-            ),
-            fileSize: Number(att.fileSize || att.size || 0),
-          },
-          { autoCommit: false },
-        );
-      }
+    if (
+      config.submissionVisibility === "SELECTED_ROLES" &&
+      config.viewerRoleIds.length > 0
+    ) {
+      await replaceViewerRoles(
+        connection,
+        chatId,
+        assignmentId,
+        config.viewerRoleIds,
+      );
     }
+
+    await insertAssignmentAttachments(connection, assignmentId, attachments);
 
     // Also post a big assignment message (with any attached question files) into the group chat
     const formattedDue =
@@ -588,7 +986,7 @@ export async function handleCreateAssignment(
           })
         : "";
 
-    const formattedText = `📝 ASSIGNMENT: ${title.trim()}${
+    const formattedText = `📝 ${term.singular.toUpperCase()}: ${String(title).trim()}${
       formattedDue ? `\nDue: ${formattedDue}` : ""
     }${description?.trim() ? `\n\n${description.trim()}` : ""}`;
 
@@ -606,8 +1004,8 @@ export async function handleCreateAssignment(
       recipients,
       assignmentId,
       body: formattedDue
-        ? `${title.trim()} (Due: ${formattedDue})`
-        : title.trim(),
+        ? `${String(title).trim()} (Due: ${formattedDue})`
+        : String(title).trim(),
     });
 
     await connection.commit();
@@ -621,7 +1019,7 @@ export async function handleCreateAssignment(
         chatId: Number(chatId),
         type: "ASSIGNMENT",
         id: assignmentId,
-        title: title.trim(),
+        title: String(title).trim(),
       });
     } catch (socketErr) {
       console.warn("Assignment socket broadcast warning:", socketErr.message);
@@ -632,9 +1030,18 @@ export async function handleCreateAssignment(
     res.writeHead(201, { "Content-Type": "application/json" });
     return res.end(
       JSON.stringify({
-        message: "Assignment created successfully",
+        message: `${term.singular} created successfully`,
         assignmentId,
         chatMessage: messagePayload,
+        allowLate: config.allowLate,
+        requireId: config.requireId,
+        requireSection: config.requireSection,
+        requireDepartment: config.requireDepartment,
+        submissionVisibility: config.submissionVisibility,
+        viewerRoleIds:
+          config.submissionVisibility === "SELECTED_ROLES"
+            ? config.viewerRoleIds
+            : [],
       }),
     );
   } catch (err) {
@@ -657,6 +1064,352 @@ export async function handleCreateAssignment(
   }
 }
 
+// updates assignment metadata, config flags, visibility, audience, and attachments
+export async function handleUpdateAssignment(req, res, assignmentId) {
+  const userId = req.user?.userId || req.userId;
+  const body = req.body || {};
+  const id = Number(assignmentId);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Invalid assignmentId" }));
+  }
+
+  let connection;
+  try {
+    connection = await getConnection();
+    const existingRes = await connection.execute(
+      `SELECT a.ASSIGNMENT_ID, a.CHAT_ID, a.CREATED_BY, a.TITLE, a.DESCRIPTION,
+              a.DUE_DATE, a.IS_LOCKED, a.ALLOW_LATE, a.REQUIRE_SUBMITTER_ID,
+              a.REQUIRE_SECTION, a.REQUIRE_DEPARTMENT, a.SUBMISSION_VISIBILITY,
+              cm.ROLE AS MEMBER_ROLE
+       FROM ASSIGNMENT a
+       LEFT JOIN CHAT_MEMBER cm ON cm.CHAT_ID = a.CHAT_ID
+         AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
+       WHERE a.ASSIGNMENT_ID = :assignmentId`,
+      { assignmentId: id, userId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "Assignment not found" }));
+    }
+
+    const isCreator = Number(existing.CREATED_BY) === Number(userId);
+    const isAdmin = existing.MEMBER_ROLE === "ADMIN";
+    if (!isCreator && !isAdmin) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      return res.end(
+        JSON.stringify({
+          error: "Only the creator or a group admin can edit this assignment",
+        }),
+      );
+    }
+
+    const config = parseAssignmentConfig(body, existing);
+
+    const nextTitle =
+      body.title !== undefined ? String(body.title).trim() : existing.TITLE;
+    if (!nextTitle) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "Title cannot be empty" }));
+    }
+
+    const nextDescription =
+      body.description !== undefined
+        ? String(body.description ?? "")
+        : existing.DESCRIPTION;
+
+    let nextDueDate = existing.DUE_DATE;
+    if (body.dueDate !== undefined) {
+      if (body.dueDate === null || body.dueDate === "") {
+        nextDueDate = null;
+      } else {
+        const parsed = new Date(body.dueDate);
+        if (Number.isNaN(parsed.getTime())) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ error: "Invalid dueDate" }));
+        }
+        nextDueDate = parsed;
+      }
+    }
+
+    if (config.viewerRoleIdsProvided && config.viewerRoleIds.length > 0) {
+      await validateViewerRoleIds(
+        connection,
+        existing.CHAT_ID,
+        config.viewerRoleIds,
+      );
+    }
+
+    let audienceChanged = false;
+    let recipients = null;
+    if (body.audienceRoleId !== undefined || body.roleId !== undefined) {
+      const rawRoleId =
+        body.audienceRoleId !== undefined ? body.audienceRoleId : body.roleId;
+      const normalizedAudienceRoleId =
+        rawRoleId == null
+          ? null
+          : typeof rawRoleId === "string" && /^\d+$/.test(rawRoleId.trim())
+            ? Number(rawRoleId.trim())
+            : rawRoleId;
+      recipients = await resolveAudience(
+        connection,
+        existing.CHAT_ID,
+        userId,
+        normalizedAudienceRoleId,
+      );
+      audienceChanged = true;
+    }
+
+    if (body.attachments !== undefined && !Array.isArray(body.attachments)) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "attachments must be an array" }));
+    }
+
+    await connection.execute(
+      `UPDATE ASSIGNMENT
+       SET TITLE = :title,
+           DESCRIPTION = :description,
+           DUE_DATE = :dueDate,
+           ALLOW_LATE = :allowLate,
+           REQUIRE_SUBMITTER_ID = :requireId,
+           REQUIRE_SECTION = :requireSection,
+           REQUIRE_DEPARTMENT = :requireDepartment,
+           SUBMISSION_VISIBILITY = :submissionVisibility,
+           UPDATED_AT = CURRENT_TIMESTAMP
+       WHERE ASSIGNMENT_ID = :assignmentId`,
+      {
+        title: nextTitle,
+        description: nextDescription,
+        dueDate: nextDueDate,
+        allowLate: config.allowLate ? "Y" : "N",
+        requireId: config.requireId ? "Y" : "N",
+        requireSection: config.requireSection ? "Y" : "N",
+        requireDepartment: config.requireDepartment ? "Y" : "N",
+        submissionVisibility: config.submissionVisibility,
+        assignmentId: id,
+      },
+      { autoCommit: false },
+    );
+
+    if (config.submissionVisibility === "SELECTED_ROLES") {
+      if (config.viewerRoleIdsProvided) {
+        await replaceViewerRoles(
+          connection,
+          existing.CHAT_ID,
+          id,
+          config.viewerRoleIds,
+        );
+      }
+    } else {
+      await replaceViewerRoles(connection, existing.CHAT_ID, id, []);
+    }
+
+    if (audienceChanged) {
+      await connection.execute(
+        `DELETE FROM GROUP_POST_AUDIENCE
+         WHERE POST_TYPE = 'ASSIGNMENT' AND POST_ID = :assignmentId`,
+        { assignmentId: id },
+        { autoCommit: false },
+      );
+      await saveAudience(
+        connection,
+        existing.CHAT_ID,
+        "ASSIGNMENT",
+        id,
+        recipients,
+      );
+    }
+
+    if (body.attachments !== undefined) {
+      await connection.execute(
+        `DELETE FROM ASSIGNMENT_ATTACHMENT WHERE ASSIGNMENT_ID = :assignmentId`,
+        { assignmentId: id },
+        { autoCommit: false },
+      );
+      await insertAssignmentAttachments(connection, id, body.attachments);
+    }
+
+    const viewerRoleIdsMap = await loadViewerRoleIdsMap(connection, [id]);
+    const finalViewerRoleIds = viewerRoleIdsMap.get(id) || [];
+    const groupType = await getGroupType(connection, existing.CHAT_ID);
+    const term = getWorkTerm(groupType);
+
+    await connection.commit();
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(
+      JSON.stringify({
+        message: `${term.singular} updated successfully`,
+        assignment: {
+          assignmentId: id,
+          createdBy: existing.CREATED_BY,
+          title: nextTitle,
+          description: nextDescription,
+          dueDate: nextDueDate,
+          isLocked: existing.IS_LOCKED === "Y",
+          allowLate: config.allowLate,
+          requireId: config.requireId,
+          requireSection: config.requireSection,
+          requireDepartment: config.requireDepartment,
+          submissionVisibility: config.submissionVisibility,
+          viewerRoleIds: finalViewerRoleIds,
+        },
+      }),
+    );
+  } catch (err) {
+    if (respondRoleError(res, err)) return;
+    console.error("Update Assignment Error:", err);
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch (e) {}
+    }
+    markDatabaseError(res, err);
+    res.writeHead(500, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Failed to update assignment" }));
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch (e) {}
+    }
+  }
+}
+
+// deletes an assignment, cascades db rows, and cleans up unreferenced cloudinary assets
+export async function handleDeleteAssignment(req, res, assignmentId) {
+  const userId = req.user?.userId || req.userId;
+  const id = Number(assignmentId);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Invalid assignmentId" }));
+  }
+
+  let connection;
+  try {
+    connection = await getConnection();
+
+    const existingRes = await connection.execute(
+      `SELECT a.ASSIGNMENT_ID, a.CHAT_ID, a.CREATED_BY, cm.ROLE AS MEMBER_ROLE
+       FROM ASSIGNMENT a
+       LEFT JOIN CHAT_MEMBER cm ON cm.CHAT_ID = a.CHAT_ID
+         AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
+       WHERE a.ASSIGNMENT_ID = :assignmentId`,
+      { assignmentId: id, userId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "Assignment not found" }));
+    }
+
+    const isCreator = Number(existing.CREATED_BY) === Number(userId);
+    const isAdmin = existing.MEMBER_ROLE === "ADMIN";
+    if (!isCreator && !isAdmin) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      return res.end(
+        JSON.stringify({
+          error: "Only the creator or a group admin can delete this assignment",
+        }),
+      );
+    }
+
+    const [attRes, subRes] = await Promise.all([
+      connection.execute(
+        `SELECT FILE_PATH FROM ASSIGNMENT_ATTACHMENT WHERE ASSIGNMENT_ID = :assignmentId`,
+        { assignmentId: id },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+      ),
+      connection.execute(
+        `SELECT FILE_URL FROM ASSIGNMENT_SUBMISSION WHERE ASSIGNMENT_ID = :assignmentId`,
+        { assignmentId: id },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+      ),
+    ]);
+
+    const attachmentUrls = attRes.rows
+      .map((r) => unwrapStoredUrl(r.FILE_PATH))
+      .filter(Boolean);
+    const submissionUrls = subRes.rows
+      .map((r) => unwrapStoredUrl(r.FILE_URL))
+      .filter(Boolean);
+    const deletedSubmissionsCount = subRes.rows.length;
+
+    // dm attachment paths are encrypted with random ivs, so compare decrypted urls/asset keys in js
+    const dmReferencedUrls = new Set();
+    const dmReferencedAssetKeys = new Set();
+    if (submissionUrls.length > 0) {
+      const dmAttRes = await connection.execute(
+        `SELECT att.FILE_PATH
+         FROM ATTACHMENT att
+         JOIN MESSAGE m ON m.MESSAGE_ID = att.MESSAGE_ID
+         JOIN CHAT c ON c.CHAT_ID = m.CHAT_ID
+         WHERE c.CHAT_TYPE = 'DIRECT'
+           AND att.FILE_PATH IS NOT NULL`,
+        {},
+        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+      );
+      for (const row of dmAttRes.rows) {
+        const plainUrl = unwrapStoredUrl(row.FILE_PATH);
+        if (!plainUrl) continue;
+        dmReferencedUrls.add(plainUrl);
+        const parsed = parseCloudinaryAsset(plainUrl);
+        if (parsed) {
+          dmReferencedAssetKeys.add(`${parsed.resourceType}:${parsed.publicId}`);
+        }
+      }
+    }
+
+    const deletableSubmissionUrls = submissionUrls.filter((url) => {
+      if (dmReferencedUrls.has(url)) return false;
+      const parsed = parseCloudinaryAsset(url);
+      if (
+        parsed &&
+        dmReferencedAssetKeys.has(`${parsed.resourceType}:${parsed.publicId}`)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    await connection.execute(
+      `DELETE FROM ASSIGNMENT WHERE ASSIGNMENT_ID = :assignmentId`,
+      { assignmentId: id },
+      { autoCommit: false },
+    );
+    await connection.commit();
+
+    const urlsToDestroy = [...attachmentUrls, ...deletableSubmissionUrls];
+    if (urlsToDestroy.length > 0) {
+      await destroyCloudinaryAssets(urlsToDestroy);
+    }
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ deleted: true, deletedSubmissionsCount }));
+  } catch (err) {
+    console.error("Delete Assignment Error:", err);
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch (e) {}
+    }
+    markDatabaseError(res, err);
+    res.writeHead(500, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Failed to delete assignment" }));
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch (e) {}
+    }
+  }
+}
+
 export async function handleSubmitAssignment(req, res, assignmentId) {
   const userId = req.user?.userId || req.userId;
   const body = req.body || {};
@@ -669,6 +1422,16 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
   );
   const fileSize = Number(body.fileSize || body.size || 0);
   const note = body.note || "";
+  const submittedIdentifier =
+    body.submittedIdentifier != null
+      ? String(body.submittedIdentifier).trim()
+      : "";
+  const submittedSection =
+    body.submittedSection != null ? String(body.submittedSection).trim() : "";
+  const submittedDepartment =
+    body.submittedDepartment != null
+      ? String(body.submittedDepartment).trim()
+      : "";
 
   if (!fileUrl) {
     res.writeHead(400, { "Content-Type": "application/json" });
@@ -676,12 +1439,25 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
       JSON.stringify({ error: "fileUrl or filePath is required" }),
     );
   }
+  if (
+    submittedIdentifier.length > 100 ||
+    submittedSection.length > 100 ||
+    submittedDepartment.length > 100
+  ) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(
+      JSON.stringify({
+        error: "Submission identifier, section, and department must be 100 characters or fewer",
+      }),
+    );
+  }
 
   let connection;
   try {
     connection = await getConnection();
 
-    const checkLockSql = `SELECT a.IS_LOCKED, a.CHAT_ID, a.TITLE
+    const checkLockSql = `SELECT a.IS_LOCKED, a.CHAT_ID, a.TITLE, a.DUE_DATE, a.ALLOW_LATE,
+             a.REQUIRE_SUBMITTER_ID, a.REQUIRE_SECTION, a.REQUIRE_DEPARTMENT
       FROM ASSIGNMENT a
       JOIN CHAT_MEMBER cm ON cm.CHAT_ID = a.CHAT_ID
         AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL
@@ -691,12 +1467,73 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
       { assignmentId, userId },
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
-    if (lockRes.rows.length === 0 || lockRes.rows[0].IS_LOCKED === "Y") {
-      res.writeHead(400, { "Content-Type": "application/json" });
+    if (lockRes.rows.length === 0) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "Assignment not found" }));
+    }
+
+    const assignment = lockRes.rows[0];
+    const groupType = await getGroupType(connection, assignment.CHAT_ID);
+    const term = getWorkTerm(groupType);
+
+    if (assignment.IS_LOCKED === "Y") {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: `${term.singular} is locked` }));
+    }
+
+    if (
+      assignment.ALLOW_LATE === "N" &&
+      assignment.DUE_DATE &&
+      Date.now() > new Date(assignment.DUE_DATE).getTime()
+    ) {
+      res.writeHead(403, { "Content-Type": "application/json" });
       return res.end(
-        JSON.stringify({ error: "Assignment is locked or not found" }),
+        JSON.stringify({
+          error: `Late submissions are not allowed for this ${term.lowerSingular}`,
+        }),
       );
     }
+
+    if (assignment.REQUIRE_SUBMITTER_ID === "Y" && !submittedIdentifier) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      return res.end(
+        JSON.stringify({ error: "ID is required for this submission" }),
+      );
+    }
+    if (
+      groupType === "STUDY" &&
+      assignment.REQUIRE_SECTION === "Y" &&
+      !submittedSection
+    ) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      return res.end(
+        JSON.stringify({ error: "Section is required for this submission" }),
+      );
+    }
+    if (
+      groupType === "WORK" &&
+      assignment.REQUIRE_DEPARTMENT === "Y" &&
+      !submittedDepartment
+    ) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      return res.end(
+        JSON.stringify({ error: "Department is required for this submission" }),
+      );
+    }
+
+    const recipients = await loadAudience(
+      connection,
+      "ASSIGNMENT",
+      Number(assignmentId),
+      assignment.CHAT_ID,
+    );
+    const chatMessage = await insertGroupAnnouncementMessage(connection, {
+      chatId: assignment.CHAT_ID,
+      senderId: userId,
+      messageText: `Submitted ${term.lowerSingular}: ${assignment.TITLE}`,
+      type: "TEXT",
+      recipients,
+    });
 
     const sql = `
       MERGE INTO ASSIGNMENT_SUBMISSION target
@@ -709,10 +1546,24 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
           FILE_TYPE = :fileType,
           FILE_SIZE = :fileSize,
           NOTE = :note,
+          SUBMITTED_IDENTIFIER = :submittedIdentifier,
+          SUBMITTED_SECTION = :submittedSection,
+          SUBMITTED_DEPARTMENT = :submittedDepartment,
+          MESSAGE_ID = :messageId,
+          STATUS = 'SUBMITTED',
+          REJECTION_NOTE = NULL,
+          REJECTED_BY = NULL,
+          REJECTED_AT = NULL,
           SUBMITTED_AT = CURRENT_TIMESTAMP
       WHEN NOT MATCHED THEN
-        INSERT (ASSIGNMENT_ID, USER_ID, FILE_URL, FILE_NAME, FILE_TYPE, FILE_SIZE, NOTE)
-        VALUES (:assignmentId, :userId, :fileUrl, :fileName, :fileType, :fileSize, :note)
+        INSERT (
+          ASSIGNMENT_ID, USER_ID, FILE_URL, FILE_NAME, FILE_TYPE, FILE_SIZE, NOTE,
+          SUBMITTED_IDENTIFIER, SUBMITTED_SECTION, SUBMITTED_DEPARTMENT, MESSAGE_ID, STATUS
+        )
+        VALUES (
+          :assignmentId, :userId, :fileUrl, :fileName, :fileType, :fileSize, :note,
+          :submittedIdentifier, :submittedSection, :submittedDepartment, :messageId, 'SUBMITTED'
+        )
     `;
 
     await connection.execute(
@@ -725,25 +1576,14 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
         fileType,
         fileSize,
         note,
+        submittedIdentifier: submittedIdentifier || null,
+        submittedSection: submittedSection || null,
+        submittedDepartment: submittedDepartment || null,
+        messageId: chatMessage.MESSAGE_ID,
       },
       { autoCommit: false },
     );
 
-    // keep submissions private while acknowledging them in the group timeline
-    const assignment = lockRes.rows[0];
-    const recipients = await loadAudience(
-      connection,
-      "ASSIGNMENT",
-      Number(assignmentId),
-      assignment.CHAT_ID,
-    );
-    const chatMessage = await insertGroupAnnouncementMessage(connection, {
-      chatId: assignment.CHAT_ID,
-      senderId: userId,
-      messageText: `Submitted assignment: ${assignment.TITLE}`,
-      type: "TEXT",
-      recipients,
-    });
     await connection.commit();
     try {
       postRoom(getIO(), assignment.CHAT_ID, recipients).emit(
@@ -757,7 +1597,7 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
     res.writeHead(201, { "Content-Type": "application/json" });
     return res.end(
       JSON.stringify({
-        message: "Assignment submitted successfully",
+        message: `${term.singular} submitted successfully`,
         chatMessage,
       }),
     );
@@ -780,15 +1620,152 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
   }
 }
 
+// escapes oracle LIKE wildcards so literal % and _ match accurately
+function escapeLikePattern(value) {
+  return String(value).replace(/[\\%_]/g, "\\$&");
+}
+
+// finds an existing 1:1 direct chat or creates one inside the active transaction
+async function findOrCreateDirectChat(connection, userId, recipientId) {
+  const existing = await connection.execute(
+    `SELECT cm1.CHAT_ID
+     FROM CHAT_MEMBER cm1
+     JOIN CHAT_MEMBER cm2 ON cm1.CHAT_ID = cm2.CHAT_ID
+     JOIN CHAT c ON cm1.CHAT_ID = c.CHAT_ID
+     WHERE cm1.USER_ID = :userId
+       AND cm2.USER_ID = :recipientId
+       AND c.CHAT_TYPE = 'DIRECT'`,
+    { userId, recipientId },
+    { outFormat: oracledb.OUT_FORMAT_OBJECT },
+  );
+  if (existing.rows.length > 0) {
+    return Number(existing.rows[0].CHAT_ID);
+  }
+
+  const created = await connection.execute(
+    `INSERT INTO CHAT (CHAT_TYPE) VALUES ('DIRECT') RETURNING CHAT_ID INTO :chatId`,
+    { chatId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
+    { autoCommit: false },
+  );
+  const newChatId = Number(created.outBinds.chatId[0]);
+
+  await connection.executeMany(
+    `INSERT INTO CHAT_MEMBER (CHAT_ID, USER_ID, ROLE)
+     VALUES (:chatId, :memberUserId, 'MEMBER')`,
+    [
+      { chatId: newChatId, memberUserId: Number(userId) },
+      { chatId: newChatId, memberUserId: Number(recipientId) },
+    ],
+    { autoCommit: false },
+  );
+  return newChatId;
+}
+
+// inserts an encrypted rejection message (with optional reply target and attachment)
+async function insertRejectionMessage(
+  connection,
+  { chatId, senderId, messageText, replyTo = null, attachment = null, recipients = null },
+) {
+  const senderRes = await connection.execute(
+    `SELECT USERNAME, FULL_NAME, PROFILE_PICTURE FROM USERS WHERE USER_ID = :senderId`,
+    { senderId },
+    { outFormat: oracledb.OUT_FORMAT_OBJECT },
+  );
+  const senderInfo = senderRes.rows[0] || {};
+  const { text, encrypted } = fitGroupTimelineMessage(messageText, encryptText);
+
+  const msgRes = await connection.execute(
+    `INSERT INTO MESSAGE (CHAT_ID, SENDER_ID, MESSAGE_TEXT, MESSAGE_TYPE, REPLY_TO)
+     VALUES (:chatId, :senderId, :messageText, 'TEXT', :replyTo)
+     RETURNING MESSAGE_ID INTO :messageId`,
+    {
+      chatId,
+      senderId,
+      messageText: encrypted,
+      replyTo: replyTo || null,
+      messageId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
+    },
+    { autoCommit: false },
+  );
+  const newMessageId = Number(msgRes.outBinds.messageId[0]);
+
+  const insertedAttachments = [];
+  if (attachment?.fileUrl) {
+    const fileName = attachment.fileName || "Submission";
+    const safeFileType = normalizeDbFileType(attachment.fileType, fileName);
+    const fileSize = Number(attachment.fileSize || 0);
+    const attRes = await connection.execute(
+      `INSERT INTO ATTACHMENT (MESSAGE_ID, FILE_NAME, FILE_PATH, FILE_TYPE, FILE_SIZE)
+       VALUES (:messageId, :fileName, :filePath, :fileType, :fileSize)
+       RETURNING ATTACHMENT_ID INTO :attId`,
+      {
+        messageId: newMessageId,
+        fileName,
+        filePath: encryptText(attachment.fileUrl),
+        fileType: safeFileType,
+        fileSize,
+        attId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
+      },
+      { autoCommit: false },
+    );
+    insertedAttachments.push({
+      ATTACHMENT_ID: attRes.outBinds.attId[0],
+      MESSAGE_ID: newMessageId,
+      FILE_NAME: fileName,
+      URL: attachment.fileUrl,
+      FILE_TYPE: safeFileType,
+      FILE_SIZE: fileSize,
+    });
+  }
+
+  await connection.execute(
+    `UPDATE CHAT SET LAST_MESSAGE_ID = :newMessageId WHERE CHAT_ID = :chatId`,
+    { newMessageId, chatId },
+    { autoCommit: false },
+  );
+  await connection.execute(
+    `INSERT INTO MESSAGE_STATUS (MESSAGE_ID, USER_ID, STATUS)
+     VALUES (:newMessageId, :senderId, 'SENT')`,
+    { newMessageId, senderId },
+    { autoCommit: false },
+  );
+  await saveAudience(connection, chatId, "MESSAGE", newMessageId, recipients);
+
+  return {
+    MESSAGE_ID: newMessageId,
+    CHAT_ID: Number(chatId),
+    SENDER_ID: Number(senderId),
+    SENDER_USERNAME: senderInfo.USERNAME,
+    SENDER_FULL_NAME: senderInfo.FULL_NAME,
+    SENDER_PROFILE_PICTURE: senderInfo.PROFILE_PICTURE,
+    MESSAGE_TEXT: text,
+    MESSAGE_TYPE: "TEXT",
+    REPLY_TO: replyTo || null,
+    IS_EDITED: "N",
+    SENT_AT: new Date().toISOString(),
+    ATTACHMENTS: insertedAttachments,
+  };
+}
+
 // gets assignment submissions
 export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
   const userId = req.user?.userId || req.userId;
+  const parsedUrl = new URL(
+    req.url,
+    `http://${req.headers.host || "localhost"}`,
+  );
+  const rawSearch = (parsedUrl.searchParams.get("q") || "").trim();
+  const sortParam = (parsedUrl.searchParams.get("sort") || "latest")
+    .trim()
+    .toLowerCase();
+  const orderDirection = sortParam === "oldest" ? "ASC" : "DESC";
+
   let connection;
   try {
     connection = await getConnection();
 
     const authSql = `
-      SELECT cm.ROLE
+      SELECT cm.ROLE, cm.CHAT_ID, a.CREATED_BY, a.SUBMISSION_VISIBILITY
       FROM ASSIGNMENT a
       JOIN CHAT_MEMBER cm ON a.CHAT_ID = cm.CHAT_ID
       WHERE a.ASSIGNMENT_ID = :assignmentId AND cm.USER_ID = :userId
@@ -800,29 +1777,54 @@ export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
-    if (
-      authRes.rows.length === 0 ||
-      (authRes.rows[0].ROLE !== "ADMIN" && authRes.rows[0].ROLE !== "OWNER")
-    ) {
+    const authRow = authRes.rows[0];
+    const allowed = authRow
+      ? await canViewAssignmentSubmissions(connection, {
+          chatId: authRow.CHAT_ID,
+          assignmentId,
+          userId,
+          memberRole: authRow.ROLE,
+          createdBy: authRow.CREATED_BY,
+          submissionVisibility: authRow.SUBMISSION_VISIBILITY,
+        })
+      : false;
+
+    if (!authRow || !allowed) {
       res.writeHead(403, { "Content-Type": "application/json" });
       return res.end(
-        JSON.stringify({ error: "Only admins or owners can view submissions" }),
+        JSON.stringify({
+          error: "You do not have permission to view submissions for this assignment",
+        }),
       );
+    }
+
+    const binds = { assignmentId };
+    let searchClause = "";
+    if (rawSearch) {
+      binds.searchPattern = `%${escapeLikePattern(rawSearch.toLowerCase())}%`;
+      searchClause = `AND (
+        LOWER(NVL(u.FULL_NAME, '')) LIKE :searchPattern ESCAPE '\\'
+        OR LOWER(NVL(u.USERNAME, '')) LIKE :searchPattern ESCAPE '\\'
+        OR LOWER(NVL(s.SUBMITTED_IDENTIFIER, '')) LIKE :searchPattern ESCAPE '\\'
+      )`;
     }
 
     const sql = `
       SELECT s.SUBMISSION_ID, s.ASSIGNMENT_ID, s.USER_ID AS STUDENT_ID, 
              u.FULL_NAME AS STUDENT_NAME, u.USERNAME AS STUDENT_USERNAME,
-             s.FILE_URL, s.FILE_NAME, s.FILE_TYPE, s.FILE_SIZE, s.NOTE, s.SUBMITTED_AT
+             s.FILE_URL, s.FILE_NAME, s.FILE_TYPE, s.FILE_SIZE, s.NOTE, s.SUBMITTED_AT,
+             s.SUBMITTED_IDENTIFIER, s.SUBMITTED_SECTION, s.SUBMITTED_DEPARTMENT,
+             s.MESSAGE_ID, s.STATUS, s.REJECTION_NOTE, s.REJECTED_BY, s.REJECTED_AT
       FROM ASSIGNMENT_SUBMISSION s
       JOIN USERS u ON s.USER_ID = u.USER_ID
       WHERE s.ASSIGNMENT_ID = :assignmentId
-      ORDER BY s.SUBMITTED_AT DESC
+        ${searchClause}
+      ORDER BY s.SUBMITTED_AT ${orderDirection}, s.SUBMISSION_ID ${orderDirection}
     `;
 
     const result = await connection.execute(
       sql,
-      { assignmentId },
+      binds,
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
@@ -838,6 +1840,14 @@ export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
       fileSize: row.FILE_SIZE,
       note: row.NOTE,
       submittedAt: row.SUBMITTED_AT,
+      submittedIdentifier: row.SUBMITTED_IDENTIFIER || null,
+      submittedSection: row.SUBMITTED_SECTION || null,
+      submittedDepartment: row.SUBMITTED_DEPARTMENT || null,
+      messageId: row.MESSAGE_ID || null,
+      status: row.STATUS || "SUBMITTED",
+      rejectionNote: row.REJECTION_NOTE || null,
+      rejectedBy: row.REJECTED_BY || null,
+      rejectedAt: row.REJECTED_AT || null,
     }));
 
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -849,6 +1859,239 @@ export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
     return res.end(
       JSON.stringify({ error: "Failed to fetch assignment submissions" }),
     );
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch (e) {}
+    }
+  }
+}
+
+// rejects a submission and sends feedback either privately in a DM or as a group reply
+export async function handleRejectSubmission(
+  req,
+  res,
+  assignmentId,
+  submissionId,
+) {
+  const userId = req.user?.userId || req.userId;
+  const body = req.body || {};
+  const aid = Number(assignmentId);
+  const sid = Number(submissionId);
+  const mode = typeof body.mode === "string" ? body.mode.trim().toUpperCase() : "";
+  const rejectionNote =
+    typeof body.rejectionNote === "string" ? body.rejectionNote.trim() : "";
+
+  if (!Number.isSafeInteger(aid) || aid < 1 || !Number.isSafeInteger(sid) || sid < 1) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Invalid assignmentId or submissionId" }));
+  }
+  if (mode !== "PRIVATE" && mode !== "GROUP") {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "mode must be PRIVATE or GROUP" }));
+  }
+  if (!rejectionNote) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "rejectionNote is required" }));
+  }
+  if (rejectionNote.length > 1000) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(
+      JSON.stringify({ error: "rejectionNote must be 1000 characters or fewer" }),
+    );
+  }
+
+  let connection;
+  try {
+    connection = await getConnection();
+
+    const authRes = await connection.execute(
+      `SELECT cm.ROLE, cm.CHAT_ID, a.CREATED_BY, a.SUBMISSION_VISIBILITY, a.TITLE
+       FROM ASSIGNMENT a
+       JOIN CHAT_MEMBER cm ON a.CHAT_ID = cm.CHAT_ID
+       WHERE a.ASSIGNMENT_ID = :assignmentId AND cm.USER_ID = :userId
+         AND cm.LEFT_AT IS NULL AND ${audienceFilter("ASSIGNMENT", "a.ASSIGNMENT_ID")}`,
+      { assignmentId: aid, userId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    const authRow = authRes.rows[0];
+    const allowed = authRow
+      ? await canViewAssignmentSubmissions(connection, {
+          chatId: authRow.CHAT_ID,
+          assignmentId: aid,
+          userId,
+          memberRole: authRow.ROLE,
+          createdBy: authRow.CREATED_BY,
+          submissionVisibility: authRow.SUBMISSION_VISIBILITY,
+        })
+      : false;
+
+    if (!authRow || !allowed) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      return res.end(
+        JSON.stringify({
+          error: "You do not have permission to reject submissions for this assignment",
+        }),
+      );
+    }
+
+    const subRes = await connection.execute(
+      `SELECT s.SUBMISSION_ID, s.ASSIGNMENT_ID, s.USER_ID, s.FILE_URL, s.FILE_NAME,
+              s.FILE_TYPE, s.FILE_SIZE, s.MESSAGE_ID, u.FULL_NAME, u.USERNAME
+       FROM ASSIGNMENT_SUBMISSION s
+       JOIN USERS u ON u.USER_ID = s.USER_ID
+       WHERE s.SUBMISSION_ID = :submissionId AND s.ASSIGNMENT_ID = :assignmentId`,
+      { submissionId: sid, assignmentId: aid },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    const submission = subRes.rows[0];
+    if (!submission) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "Submission not found" }));
+    }
+
+    const studentId = Number(submission.USER_ID);
+    const studentName = submission.FULL_NAME || submission.USERNAME || "Member";
+
+    if (mode === "PRIVATE") {
+      if (studentId === Number(userId)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        return res.end(
+          JSON.stringify({ error: "Cannot send a private rejection to yourself" }),
+        );
+      }
+
+      // block check must happen before mutating submission status
+      const blockRes = await connection.execute(
+        `SELECT 1 FROM BLOCKED_USER
+         WHERE (USER_ID = :reviewerId AND BLOCKED_USER_ID = :studentId)
+            OR (USER_ID = :studentId AND BLOCKED_USER_ID = :reviewerId)`,
+        { reviewerId: userId, studentId },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+      );
+      if (blockRes.rows.length > 0) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        return res.end(
+          JSON.stringify({
+            error: "Cannot send privately because messaging is blocked between you and this member.",
+            code: "USER_BLOCKED",
+          }),
+        );
+      }
+    }
+
+    const groupType = await getGroupType(connection, authRow.CHAT_ID);
+    const term = getWorkTerm(groupType);
+
+    await connection.execute(
+      `UPDATE ASSIGNMENT_SUBMISSION
+       SET STATUS = 'REJECTED',
+           REJECTION_NOTE = :rejectionNote,
+           REJECTED_BY = :rejectedBy,
+           REJECTED_AT = CURRENT_TIMESTAMP
+       WHERE SUBMISSION_ID = :submissionId AND ASSIGNMENT_ID = :assignmentId`,
+      {
+        rejectionNote,
+        rejectedBy: userId,
+        submissionId: sid,
+        assignmentId: aid,
+      },
+      { autoCommit: false },
+    );
+
+    let targetChatId;
+    let chatMessage;
+    let recipientsForEmit;
+
+    if (mode === "PRIVATE") {
+      targetChatId = await findOrCreateDirectChat(connection, userId, studentId);
+      const plainFileUrl = unwrapStoredUrl(submission.FILE_URL);
+      chatMessage = await insertRejectionMessage(connection, {
+        chatId: targetChatId,
+        senderId: userId,
+        messageText: `${term.singular} rejected (${authRow.TITLE}): ${rejectionNote}`,
+        attachment: plainFileUrl
+          ? {
+              fileUrl: plainFileUrl,
+              fileName: submission.FILE_NAME || "Submission",
+              fileType: submission.FILE_TYPE,
+              fileSize: submission.FILE_SIZE,
+            }
+          : null,
+      });
+      // emit to both user rooms in case the direct chat was just created
+      recipientsForEmit = [Number(userId), studentId];
+    } else {
+      targetChatId = Number(authRow.CHAT_ID);
+      const replyTo = submission.MESSAGE_ID ? Number(submission.MESSAGE_ID) : null;
+      const recipients = await loadAudience(
+        connection,
+        "ASSIGNMENT",
+        aid,
+        targetChatId,
+      );
+      const groupText = replyTo
+        ? `${term.singular} rejected (${authRow.TITLE}): ${rejectionNote}`
+        : `${term.singular} rejected for ${studentName} (${authRow.TITLE}): ${rejectionNote}`;
+      chatMessage = await insertRejectionMessage(connection, {
+        chatId: targetChatId,
+        senderId: userId,
+        messageText: groupText,
+        replyTo,
+        recipients,
+      });
+      recipientsForEmit = recipients;
+    }
+
+    const notifications = await saveGroupNotifications(connection, {
+      chatId: targetChatId,
+      type: "ASSIGNMENT",
+      recipients: [studentId],
+      assignmentId: aid,
+      body: `${term.singular} rejected (${authRow.TITLE}): ${rejectionNote.slice(0, 120)}`,
+    });
+
+    await connection.commit();
+
+    try {
+      postRoom(getIO(), targetChatId, recipientsForEmit).emit(
+        "receive_message",
+        chatMessage,
+      );
+      await notifyChatListChanged(connection, targetChatId);
+    } catch (socketErr) {
+      console.warn("Rejection broadcast warning:", socketErr.message);
+    }
+
+    dispatchGroupNotifications(notifications);
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(
+      JSON.stringify({
+        rejected: true,
+        mode,
+        submissionId: sid,
+        assignmentId: aid,
+        status: "REJECTED",
+        rejectionNote,
+        rejectedBy: Number(userId),
+        chatId: targetChatId,
+        chatMessage,
+      }),
+    );
+  } catch (err) {
+    console.error("Reject Submission Error:", err);
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch (e) {}
+    }
+    markDatabaseError(res, err);
+    res.writeHead(500, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Failed to reject submission" }));
   } finally {
     if (connection) {
       try {

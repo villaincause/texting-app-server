@@ -1,4 +1,4 @@
-import { audienceFilter } from "../utils/groupRoles.js";
+import { audienceFilter, checkSoleAdminGuard } from "../utils/groupRoles.js";
 import { markDatabaseError } from "../utils/database-error.js";
 import oracledb from "oracledb";
 import { getConnection } from "../config/database.js";
@@ -13,11 +13,17 @@ import {
   decodeChatMessageText,
   encodeWallpaperNotice,
   formatWallpaperNotice,
-  isWallpaperNotice,
+  getNoticeMessageType,
   normalizeWallpaper,
   readStoredWallpaper,
   WALLPAPER_CHANGE_TYPE,
 } from "../utils/wallpaperActivity.js";
+import {
+  emitGroupActivity,
+  formatMemberList,
+  getUserDisplayName,
+  insertGroupActivity,
+} from "../utils/systemActivity.js";
 
 // Access or initiate a 1-on-1 DIRECT chat with a contact
 export async function handleCreateOrGetDirectChat(req, res) {
@@ -212,6 +218,7 @@ export async function handleGetUserChats(req, res) {
         gm.GROUP_TYPE,
         gm.DESCRIPTION AS GROUP_DESCRIPTION,
         gm.PROFILE_PICTURE AS GROUP_PROFILE_PICTURE,
+        gm.RESTRICT_MESSAGING,
         lm.MESSAGE_ID AS LAST_MESSAGE_ID,
         lm.MESSAGE_TEXT AS LAST_MESSAGE_TEXT,
         lm.MESSAGE_TYPE AS LAST_MESSAGE_TYPE,
@@ -367,6 +374,12 @@ export async function handleGetUserChats(req, res) {
         chatId: row.CHAT_ID,
         chatType: row.CHAT_TYPE,
         groupType: isGroup ? row.GROUP_TYPE || "WORK" : null,
+        RESTRICT_MESSAGING: isGroup
+          ? row.RESTRICT_MESSAGING === "Y"
+            ? "Y"
+            : "N"
+          : "N",
+        restrictMessaging: isGroup && row.RESTRICT_MESSAGING === "Y",
         isGroup,
         name: resolvedName,
         title: resolvedName,
@@ -444,6 +457,7 @@ export async function handleGetGroupMembers(req, res, chatId) {
         ${visiblePhoneSql("u", "viewerId")} AS PHONE_NUMBER,
         u.PROFILE_PICTURE,
         cm.ROLE,
+        cm.ADMIN_TITLE,
         cm.JOINED_AT
       FROM CHAT_MEMBER cm
       JOIN USERS u ON cm.USER_ID = u.USER_ID
@@ -453,7 +467,7 @@ export async function handleGetGroupMembers(req, res, chatId) {
           WHERE viewer.CHAT_ID = cm.CHAT_ID AND viewer.USER_ID = :viewerId
             AND viewer.LEFT_AT IS NULL
         )
-      ORDER BY CASE WHEN cm.ROLE IN ('OWNER', 'ADMIN') THEN 1 ELSE 2 END, u.FULL_NAME ASC
+      ORDER BY CASE WHEN cm.ROLE = 'ADMIN' THEN 1 ELSE 2 END, u.FULL_NAME ASC
     `;
 
     const result = await connection.execute(
@@ -470,6 +484,7 @@ export async function handleGetGroupMembers(req, res, chatId) {
       profilePicture: m.PROFILE_PICTURE || null,
       isOnline: isUserOnline(m.USER_ID),
       role: m.ROLE,
+      adminTitle: m.ADMIN_TITLE || null,
       joinedAt: m.JOINED_AT,
     }));
 
@@ -596,13 +611,35 @@ export async function handleAddGroupMember(req, res, chatId) {
     `;
 
     let totalInserted = 0;
+    const addedIds = [];
     for (const uid of targetIds) {
-      const result = await connection.execute(insertSql, {
+      const result = await connection.execute(
+        insertSql,
+        {
+          chatId: Number(chatId),
+          currentUserId: Number(currentUserId),
+          targetUserId: uid,
+        },
+        { autoCommit: false },
+      );
+      if (result.rowsAffected > 0) {
+        totalInserted += result.rowsAffected;
+        addedIds.push(uid);
+      }
+    }
+
+    let activity = null;
+    if (addedIds.length > 0) {
+      const actorName = await getUserDisplayName(connection, currentUserId);
+      const memberNames = [];
+      for (const uid of addedIds) {
+        memberNames.push(await getUserDisplayName(connection, uid));
+      }
+      activity = await insertGroupActivity(connection, {
         chatId: Number(chatId),
-        currentUserId: Number(currentUserId),
-        targetUserId: uid,
+        senderId: Number(currentUserId),
+        text: `${actorName} added ${formatMemberList(memberNames)}.`,
       });
-      totalInserted += result.rowsAffected;
     }
 
     await connection.commit();
@@ -617,6 +654,11 @@ export async function handleAddGroupMember(req, res, chatId) {
         );
       }
       return;
+    }
+
+    if (activity) {
+      emitGroupActivity(Number(chatId), activity);
+      await notifyChatListChanged(connection, Number(chatId));
     }
 
     if (!res.headersSent) {
@@ -651,7 +693,7 @@ export async function handleAddGroupMember(req, res, chatId) {
 }
 
 // POST /api/chats/:chatId/leave or DELETE /api/chats/:chatId/members/me
-// Removes the current user from the group and transfers OWNER role if needed
+// Removes the current user from the group while preventing the sole active ADMIN from exiting a multi-member group
 export async function handleLeaveGroup(req, res, chatId) {
   const userId = req.user?.userId || req.userId;
   const numericChatId = Number(chatId);
@@ -694,14 +736,16 @@ export async function handleLeaveGroup(req, res, chatId) {
       return;
     }
 
-    // Verify requester is currently in CHAT_MEMBER
+    // Verify requester is currently active in CHAT_MEMBER
     const memberRes = await connection.execute(
-      `SELECT ROLE FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :userId`,
+      `SELECT ROLE FROM CHAT_MEMBER
+       WHERE CHAT_ID = :chatId AND USER_ID = :userId AND LEFT_AT IS NULL`,
       { chatId: numericChatId, userId: numericUserId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT, autoCommit: false },
     );
 
     if (!memberRes.rows || memberRes.rows.length === 0) {
+      await connection.rollback();
       if (!res.headersSent) {
         res.writeHead(403);
         return res.end(
@@ -711,37 +755,27 @@ export async function handleLeaveGroup(req, res, chatId) {
       return;
     }
 
-    // Remove the user from CHAT_MEMBER
+    const blocked = await checkSoleAdminGuard(
+      connection,
+      { outFormat: oracledb.OUT_FORMAT_OBJECT, autoCommit: false },
+      numericChatId,
+      numericUserId,
+    );
+    if (blocked) {
+      await connection.rollback();
+      if (!res.headersSent) {
+        res.writeHead(blocked.status, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify(blocked.data));
+      }
+      return;
+    }
+
+    // Remove the user from CHAT_MEMBER (role assignments cascade automatically)
     await connection.execute(
       `DELETE FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :userId`,
       { chatId: numericChatId, userId: numericUserId },
       { autoCommit: false },
     );
-
-    // Check remaining members; promote an ADMIN or oldest MEMBER to OWNER if no OWNER remains
-    const remainingRes = await connection.execute(
-      `SELECT USER_ID, ROLE
-       FROM CHAT_MEMBER
-       WHERE CHAT_ID = :chatId
-       ORDER BY CASE ROLE WHEN 'OWNER' THEN 1 WHEN 'ADMIN' THEN 2 ELSE 3 END, JOINED_AT ASC, USER_ID ASC`,
-      { chatId: numericChatId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT },
-    );
-
-    const remainingMembers = remainingRes.rows || [];
-    if (remainingMembers.length > 0) {
-      const hasOwner = remainingMembers.some((m) => m.ROLE === "OWNER");
-      if (!hasOwner) {
-        await connection.execute(
-          `UPDATE CHAT_MEMBER SET ROLE = 'OWNER' WHERE CHAT_ID = :chatId AND USER_ID = :newOwnerId`,
-          {
-            chatId: numericChatId,
-            newOwnerId: Number(remainingMembers[0].USER_ID),
-          },
-          { autoCommit: false },
-        );
-      }
-    }
 
     await connection.commit();
 
@@ -1036,8 +1070,8 @@ export async function handleGetStarredMessages(req, res, chatId) {
 
     for (const r of rows) {
       if (r.MESSAGE_TEXT) {
-        if (isWallpaperNotice(r.MESSAGE_TEXT))
-          r.MESSAGE_TYPE = WALLPAPER_CHANGE_TYPE;
+        const noticeType = getNoticeMessageType(r.MESSAGE_TEXT);
+        if (noticeType) r.MESSAGE_TYPE = noticeType;
         r.MESSAGE_TEXT = decodeChatMessageText(r.MESSAGE_TEXT);
       }
     }

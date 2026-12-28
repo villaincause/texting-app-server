@@ -8,6 +8,15 @@ import {
   dispatchGroupNotifications,
   saveGroupNotifications,
 } from "../services/notification.service.js";
+import {
+  checkSoleAdminGuard,
+  getMemberPermissions,
+} from "../utils/groupRoles.js";
+import {
+  emitGroupActivity,
+  getUserDisplayName,
+  insertGroupActivity,
+} from "../utils/systemActivity.js";
 
 function respond(res, status, data) {
   res.writeHead(status, { "Content-Type": "application/json" });
@@ -43,15 +52,31 @@ async function editGroup(req, res, chatId, edit) {
       options,
     );
     const role = actor.rows[0]?.ROLE;
-    if (role !== "OWNER" && role !== "ADMIN") {
+    if (!role) {
       return respond(res, 403, {
-        error: "Only group admins can make this change.",
+        error: "You are not a member of this group.",
       });
     }
+    const permissions = await getMemberPermissions(
+      connection,
+      chatId,
+      userId,
+      role,
+    );
 
-    const { status, data, removedUserId, chatMessage, notifications } =
-      await edit(connection, options, role, userId);
-    if (status !== 200) return respond(res, status, data);
+    const {
+      status,
+      data,
+      removedUserId,
+      chatMessage,
+      notifications,
+      activity,
+      messagingUpdate,
+    } = await edit(connection, options, role, userId, permissions);
+    if (status !== 200) {
+      await connection.rollback();
+      return respond(res, status, data);
+    }
     await connection.commit();
 
     if (chatMessage) {
@@ -63,6 +88,16 @@ async function editGroup(req, res, chatId, edit) {
         console.warn("Group update broadcast failed:", error.message);
       }
       dispatchGroupNotifications(notifications);
+    }
+    if (activity) {
+      emitGroupActivity(chatId, activity);
+    }
+    if (messagingUpdate) {
+      try {
+        getIO().to(`chat_${chatId}`).emit("group_messaging_updated", messagingUpdate);
+      } catch (error) {
+        console.warn("Group messaging update broadcast failed:", error.message);
+      }
     }
     if (removedUserId) {
       try {
@@ -88,13 +123,26 @@ async function editGroup(req, res, chatId, edit) {
 
 // updates group profile
 export async function updateGroupProfile(req, res, chatId) {
-  const { description, profilePicture } = req.body || {};
+  const { description, profilePicture, restrictMessaging } = req.body || {};
   const hasDescription = description !== undefined;
   const hasProfilePicture = profilePicture !== undefined;
-  if (!hasDescription && !hasProfilePicture) {
+  const hasRestrictMessaging = restrictMessaging !== undefined;
+  if (!hasDescription && !hasProfilePicture && !hasRestrictMessaging) {
     return respond(res, 400, {
-      error: "Provide a group description or photo.",
+      error: "Provide a group description, photo, or messaging setting.",
     });
+  }
+  let nextRestrictFlag = null;
+  if (hasRestrictMessaging) {
+    if (restrictMessaging === true || restrictMessaging === "Y") {
+      nextRestrictFlag = "Y";
+    } else if (restrictMessaging === false || restrictMessaging === "N") {
+      nextRestrictFlag = "N";
+    } else {
+      return respond(res, 400, {
+        error: "restrictMessaging must be a boolean or 'Y'/'N'.",
+      });
+    }
   }
   if (
     hasDescription &&
@@ -127,14 +175,24 @@ export async function updateGroupProfile(req, res, chatId) {
   if (hasProfilePicture) {
     fields.GROUP_PROFILE_PICTURE = profilePicture;
   }
+  if (hasRestrictMessaging) {
+    fields.RESTRICT_MESSAGING = nextRestrictFlag;
+    fields.restrictMessaging = nextRestrictFlag === "Y";
+  }
 
   return editGroup(
     req,
     res,
     chatId,
     async (connection, options, role, userId) => {
+      if (role !== "ADMIN") {
+        return {
+          status: 403,
+          data: { error: "Only group admins can make this change." },
+        };
+      }
       const { rows } = await connection.execute(
-        "SELECT DESCRIPTION, PROFILE_PICTURE FROM GROUP_METADATA WHERE CHAT_ID = :chatId",
+        "SELECT DESCRIPTION, PROFILE_PICTURE, RESTRICT_MESSAGING FROM GROUP_METADATA WHERE CHAT_ID = :chatId",
         { chatId },
         options,
       );
@@ -149,21 +207,35 @@ export async function updateGroupProfile(req, res, chatId) {
       if (hasProfilePicture && profilePicture !== previous.PROFILE_PICTURE) {
         changes.push("photo");
       }
-      if (!changes.length) return { status: 200, data: fields };
+      const restrictChanged =
+        hasRestrictMessaging &&
+        nextRestrictFlag !== (previous.RESTRICT_MESSAGING || "N");
+      if (!changes.length && !restrictChanged) {
+        return { status: 200, data: fields };
+      }
 
       await connection.execute(
         `UPDATE GROUP_METADATA SET
          DESCRIPTION = CASE WHEN :updateDescription = 1 THEN :description ELSE DESCRIPTION END,
-         PROFILE_PICTURE = COALESCE(:profilePicture, PROFILE_PICTURE)
+         PROFILE_PICTURE = COALESCE(:profilePicture, PROFILE_PICTURE),
+         RESTRICT_MESSAGING = CASE WHEN :updateRestrict = 1 THEN :restrictMessaging ELSE RESTRICT_MESSAGING END
        WHERE CHAT_ID = :chatId`,
         {
           chatId,
           updateDescription: Number(hasDescription),
           description: fields.GROUP_DESCRIPTION ?? null,
           profilePicture: profilePicture ?? null,
+          updateRestrict: Number(hasRestrictMessaging),
+          restrictMessaging: nextRestrictFlag ?? "N",
         },
         options,
       );
+      const messagingUpdate = restrictChanged
+        ? { chatId, restrictMessaging: nextRestrictFlag === "Y" }
+        : undefined;
+      if (!changes.length) {
+        return { status: 200, data: fields, messagingUpdate };
+      }
       const messageText = `Updated the group ${changes.join(" and ")}.`;
       const chatMessage = await insertGroupAnnouncementMessage(connection, {
         chatId,
@@ -180,64 +252,161 @@ export async function updateGroupProfile(req, res, chatId) {
         type: "GROUP_UPDATE",
         body: `${senderName} ${messageText.toLowerCase()}`,
       });
-      return { status: 200, data: fields, chatMessage, notifications };
+      return {
+        status: 200,
+        data: fields,
+        chatMessage,
+        notifications,
+        messagingUpdate,
+      };
     },
   );
 }
 
-// updates group member
+// updates group member role, admin title, or removes a member
 export async function updateGroupMember(req, res, chatId, targetUserId) {
   const remove = req.method === "DELETE";
-  if (
-    !Number.isSafeInteger(targetUserId) ||
-    targetUserId <= 0 ||
-    (!remove && req.body?.role !== "ADMIN")
-  ) {
+  const hasRole = !remove && req.body?.role !== undefined;
+  const hasAdminTitle = !remove && req.body?.adminTitle !== undefined;
+
+  if (!Number.isSafeInteger(targetUserId) || targetUserId <= 0) {
     return respond(res, 400, { error: "Invalid member update." });
+  }
+  if (!remove && !hasRole && !hasAdminTitle) {
+    return respond(res, 400, { error: "Invalid member update." });
+  }
+  if (hasRole && !["ADMIN", "MEMBER"].includes(req.body.role)) {
+    return respond(res, 400, { error: "Role must be ADMIN or MEMBER." });
+  }
+
+  let normalizedTitle = null;
+  if (hasAdminTitle) {
+    if (req.body.adminTitle === null) {
+      normalizedTitle = null;
+    } else if (typeof req.body.adminTitle !== "string") {
+      return respond(res, 400, { error: "Invalid admin title." });
+    } else {
+      const trimmed = req.body.adminTitle.trim();
+      if (Array.from(trimmed).length > 40) {
+        return respond(res, 400, {
+          error: "Admin title must be 40 characters or fewer.",
+        });
+      }
+      normalizedTitle = trimmed || null;
+    }
   }
 
   return editGroup(
     req,
     res,
     chatId,
-    async (connection, options, role, userId) => {
-      if (userId === targetUserId) {
+    async (connection, options, role, userId, permissions) => {
+      const isSelf = userId === targetUserId;
+      const isAdmin = role === "ADMIN";
+      const canManageMembers = isAdmin || Boolean(permissions?.canManageMembers);
+
+      if (remove) {
+        if (!isSelf && !canManageMembers) {
+          return {
+            status: 403,
+            data: { error: "Only group admins can remove members." },
+          };
+        }
+      } else if (!isAdmin) {
         return {
           status: 403,
-          data: { error: "You can only manage other members." },
+          data: { error: "Only group admins can update member roles." },
         };
       }
+
       const binds = { chatId, targetUserId };
       const target = await connection.execute(
-        "SELECT ROLE FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :targetUserId AND LEFT_AT IS NULL",
+        "SELECT ROLE, ADMIN_TITLE FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :targetUserId AND LEFT_AT IS NULL",
         binds,
         options,
       );
       const member = target.rows[0];
-      if (!member)
+      if (!member) {
         return { status: 404, data: { error: "Group member not found." } };
-      if (
-        member.ROLE === "OWNER" ||
-        (remove && member.ROLE === "ADMIN" && role !== "OWNER")
-      ) {
+      }
+
+      if (remove) {
+        if (!isSelf && !isAdmin && member.ROLE === "ADMIN") {
+          return {
+            status: 403,
+            data: { error: "You cannot remove a group admin." },
+          };
+        }
+        const blocked = await checkSoleAdminGuard(
+          connection,
+          options,
+          chatId,
+          targetUserId,
+        );
+        if (blocked) return blocked;
+
+        await connection.execute(
+          "DELETE FROM CHAT_MEMBER WHERE CHAT_ID = :chatId AND USER_ID = :targetUserId AND LEFT_AT IS NULL",
+          binds,
+          options,
+        );
+        let activity = null;
+        if (!isSelf) {
+          const actorName = await getUserDisplayName(connection, userId, options);
+          const targetName = await getUserDisplayName(
+            connection,
+            targetUserId,
+            options,
+          );
+          activity = await insertGroupActivity(connection, {
+            chatId,
+            senderId: userId,
+            text: `${actorName} removed ${targetName}.`,
+          });
+        }
         return {
-          status: 403,
-          data: { error: "You cannot manage this member." },
+          status: 200,
+          data: { removed: true },
+          removedUserId: targetUserId,
+          activity,
         };
       }
 
-      const where =
-        "WHERE CHAT_ID = :chatId AND USER_ID = :targetUserId AND LEFT_AT IS NULL";
+      const nextRole = hasRole ? req.body.role : member.ROLE;
+      if (member.ROLE === "ADMIN" && nextRole === "MEMBER") {
+        const blocked = await checkSoleAdminGuard(
+          connection,
+          options,
+          chatId,
+          targetUserId,
+        );
+        if (blocked) return blocked;
+      }
+      if (hasAdminTitle && nextRole !== "ADMIN") {
+        return {
+          status: 400,
+          data: { error: "Admin title can only be set for admins." },
+        };
+      }
+
+      const nextTitle =
+        nextRole === "MEMBER"
+          ? null
+          : hasAdminTitle
+            ? normalizedTitle
+            : member.ADMIN_TITLE ?? null;
+
       await connection.execute(
-        remove
-          ? `DELETE FROM CHAT_MEMBER ${where}`
-          : `UPDATE CHAT_MEMBER SET ROLE = 'ADMIN' ${where}`,
-        binds,
+        `UPDATE CHAT_MEMBER
+         SET ROLE = :nextRole, ADMIN_TITLE = :nextTitle
+         WHERE CHAT_ID = :chatId AND USER_ID = :targetUserId AND LEFT_AT IS NULL`,
+        { ...binds, nextRole, nextTitle },
         options,
       );
-      return remove
-        ? { status: 200, data: { removed: true }, removedUserId: targetUserId }
-        : { status: 200, data: { role: "ADMIN" } };
+      return {
+        status: 200,
+        data: { role: nextRole, adminTitle: nextTitle },
+      };
     },
   );
 }

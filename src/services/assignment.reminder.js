@@ -1,6 +1,7 @@
 import { audienceFilter } from "../utils/groupRoles.js";
 import { getConnection } from "../config/database.js";
 import { createAndSendNotification } from "./notification.service.js";
+import { getWorkTerm } from "../utils/groupTerminology.js";
 
 async function execute(sql, binds = {}, options = {}) {
   const connection = await getConnection();
@@ -22,8 +23,10 @@ export const startAssignmentReminderScheduler = (io, userSockets) => {
         // date subtraction returns numeric days for the reminder windows
         const activeAssignments = await execute(
           `SELECT a.ASSIGNMENT_ID, a.TITLE, a.CHAT_ID,
-                (CAST(a.DUE_DATE AS DATE) - CAST(CURRENT_TIMESTAMP AS DATE)) * 24 AS HOURS_LEFT
+                (CAST(a.DUE_DATE AS DATE) - CAST(CURRENT_TIMESTAMP AS DATE)) * 24 AS HOURS_LEFT,
+                gm.GROUP_TYPE
          FROM ASSIGNMENT a
+         LEFT JOIN GROUP_METADATA gm ON gm.CHAT_ID = a.CHAT_ID
          WHERE a.IS_LOCKED = 'N'
            AND a.DUE_DATE > CURRENT_TIMESTAMP
            AND a.DUE_DATE <= CURRENT_TIMESTAMP + INTERVAL '2' DAY`,
@@ -34,6 +37,8 @@ export const startAssignmentReminderScheduler = (io, userSockets) => {
           const title = row.TITLE ?? row[1];
           const chatId = row.CHAT_ID ?? row[2];
           const hoursLeft = row.HOURS_LEFT ?? row[3];
+          const groupType = row.GROUP_TYPE ?? row[4];
+          const term = getWorkTerm(groupType);
 
           // Trigger windows: 2 days, 1 day, and 1 hour (6-hour reminder removed)
           let intervalKey = null;
@@ -72,7 +77,7 @@ export const startAssignmentReminderScheduler = (io, userSockets) => {
             await createAndSendNotification(io, userSockets, {
               userId,
               type: "ASSIGNMENT_REMINDER",
-              title: "Assignment Due Reminder",
+              title: `${term.singular} Due Reminder`,
               body: `"${title}" is due in ${timeLabel}. Tap to open.`,
               chatId,
               assignmentId,

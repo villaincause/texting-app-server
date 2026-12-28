@@ -1,9 +1,11 @@
 import { decryptText, encryptText, isEncrypted } from "./encryption.js";
 
 export const WALLPAPER_CHANGE_TYPE = "WALLPAPER_CHANGE";
+export const SYSTEM_ACTIVITY_TYPE = "SYSTEM_ACTIVITY";
 
 // Keep the existing Oracle TEXT type and identify server-created notices at read time.
 const noticePrefix = "wallpaper-change:v1:";
+const groupActivityPrefix = "group-activity:v1:";
 const mentionPrefix = "group-mentions:v1:";
 const presetNames = new Map([
   ["#0F172A", "Midnight"],
@@ -80,6 +82,28 @@ export function isWallpaperNotice(value) {
   return typeof value === "string" && value.startsWith(noticePrefix);
 }
 
+// encodes group activity notice
+export function encodeGroupActivity(text) {
+  return groupActivityPrefix + encryptText(text);
+}
+
+// detects a group activity notice
+export function isGroupActivity(value) {
+  return typeof value === "string" && value.startsWith(groupActivityPrefix);
+}
+
+// detects any server-generated system notice
+export function isSystemNotice(value) {
+  return isWallpaperNotice(value) || isGroupActivity(value);
+}
+
+// returns the decoded API message type for stored system notices
+export function getNoticeMessageType(value) {
+  if (isWallpaperNotice(value)) return WALLPAPER_CHANGE_TYPE;
+  if (isGroupActivity(value)) return SYSTEM_ACTIVITY_TYPE;
+  return null;
+}
+
 // store mention spans with the encrypted text so roster changes cannot restyle history
 export function encodeMentionedMessage(text, ranges) {
   return mentionPrefix + encryptText(JSON.stringify({ text, ranges }));
@@ -97,10 +121,13 @@ export function decodeChatMessage(value) {
       }
     }
   }
+  const raw = isWallpaperNotice(value)
+    ? value.slice(noticePrefix.length)
+    : isGroupActivity(value)
+      ? value.slice(groupActivityPrefix.length)
+      : value;
   return {
-    text: decryptText(
-      isWallpaperNotice(value) ? value.slice(noticePrefix.length) : value,
-    ),
+    text: decryptText(raw),
     ranges: [],
   };
 }

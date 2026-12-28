@@ -1,5 +1,6 @@
 import {
   audienceFilter,
+  canMemberSendInGroup,
   GroupRoleError,
   loadAudience,
   postRoom,
@@ -17,7 +18,9 @@ import { decryptText, encryptText } from "../utils/encryption.js";
 import {
   decodeChatMessage,
   encodeMentionedMessage,
-  isWallpaperNotice,
+  getNoticeMessageType,
+  isSystemNotice,
+  SYSTEM_ACTIVITY_TYPE,
   WALLPAPER_CHANGE_TYPE,
 } from "../utils/wallpaperActivity.js";
 import { findGroupMentions } from "../utils/groupMentions.js";
@@ -139,7 +142,11 @@ export async function handleSendMessage(req, res) {
     );
   }
 
-  if (String(messageType).trim().toUpperCase() === WALLPAPER_CHANGE_TYPE) {
+  const normalizedType = String(messageType).trim().toUpperCase();
+  if (
+    normalizedType === WALLPAPER_CHANGE_TYPE ||
+    normalizedType === SYSTEM_ACTIVITY_TYPE
+  ) {
     if (!res.headersSent) {
       res.writeHead(400);
       return res.end(JSON.stringify({ error: "Reserved message type" }));
@@ -184,6 +191,8 @@ export async function handleSendMessage(req, res) {
     const memberCheckSql = `
       SELECT
         c.CHAT_TYPE,
+        cm.ROLE,
+        gm.RESTRICT_MESSAGING,
         CASE WHEN c.CHAT_TYPE = 'DIRECT' AND EXISTS (
           SELECT 1 FROM CHAT_MEMBER peer
           JOIN BLOCKED_USER b
@@ -198,6 +207,7 @@ export async function handleSendMessage(req, res) {
         ) THEN 1 ELSE 0 END AS BLOCKED_BY_OTHER
       FROM CHAT_MEMBER cm
       JOIN CHAT c ON c.CHAT_ID = cm.CHAT_ID
+      LEFT JOIN GROUP_METADATA gm ON gm.CHAT_ID = c.CHAT_ID
       WHERE cm.CHAT_ID = :chatId AND cm.USER_ID = :senderId
         AND cm.LEFT_AT IS NULL
     `;
@@ -219,6 +229,28 @@ export async function handleSendMessage(req, res) {
         return res.end(JSON.stringify({ error: errorMessage }));
       }
       return;
+    }
+
+    if (membership.CHAT_TYPE === "GROUP") {
+      const allowedToSend = await canMemberSendInGroup(
+        connection,
+        chatId,
+        senderId,
+        membership.ROLE,
+        membership.RESTRICT_MESSAGING ?? "N",
+      );
+      if (!allowedToSend) {
+        if (!res.headersSent) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          return res.end(
+            JSON.stringify({
+              error: "Only selected roles can send messages in this group.",
+              code: "MESSAGING_RESTRICTED",
+            }),
+          );
+        }
+        return;
+      }
     }
 
     let recipients = await resolveAudience(
@@ -702,8 +734,8 @@ export async function handleGetMessages(req, res, chatId) {
       });
 
       messages.forEach((m) => {
-        if (isWallpaperNotice(m.MESSAGE_TEXT))
-          m.MESSAGE_TYPE = WALLPAPER_CHANGE_TYPE;
+        const noticeType = getNoticeMessageType(m.MESSAGE_TEXT);
+        if (noticeType) m.MESSAGE_TYPE = noticeType;
         decodeMessageContent(m);
         if (m.DELETED_FOR_ALL === "Y") {
           m.ATTACHMENTS = [];
@@ -794,11 +826,11 @@ export async function handleEditMessage(req, res, messageId) {
       return;
     }
 
-    if (isWallpaperNotice(row.MESSAGE_TEXT)) {
+    if (isSystemNotice(row.MESSAGE_TEXT)) {
       if (!res.headersSent) {
         res.writeHead(403);
         return res.end(
-          JSON.stringify({ error: "Wallpaper notices cannot be edited" }),
+          JSON.stringify({ error: "System notices cannot be edited" }),
         );
       }
       return;

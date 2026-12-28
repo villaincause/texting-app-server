@@ -12,6 +12,7 @@ import {
   markMessageSeen,
 } from "../services/messageStatus.service.js";
 import { getConnection } from "../config/database.js";
+import { canMemberSendInGroup } from "../utils/groupRoles.js";
 
 let io = null;
 
@@ -168,23 +169,43 @@ const getUserPresence = async (userId) => {
   }
 };
 
-// checks whether either participant in a direct chat has blocked the other
-const isDirectChatBlocked = async (chatId, userId) => {
+// checks whether the user is allowed to emit typing indicators in a chat
+const canSendTyping = async (chatId, userId) => {
   let connection;
   try {
     connection = await getConnection();
     const { rows } = await connection.execute(
-      `SELECT 1 FROM CHAT c
-       JOIN CHAT_MEMBER peer ON peer.CHAT_ID = c.CHAT_ID AND peer.USER_ID <> :userId
-       JOIN BLOCKED_USER b ON
-         (b.USER_ID = :userId AND b.BLOCKED_USER_ID = peer.USER_ID)
-         OR (b.USER_ID = peer.USER_ID AND b.BLOCKED_USER_ID = :userId)
-       WHERE c.CHAT_ID = :chatId AND c.CHAT_TYPE = 'DIRECT'`,
+      `SELECT
+         c.CHAT_TYPE,
+         cm.ROLE,
+         gm.RESTRICT_MESSAGING,
+         CASE WHEN c.CHAT_TYPE = 'DIRECT' AND EXISTS (
+           SELECT 1 FROM CHAT_MEMBER peer
+           JOIN BLOCKED_USER b ON
+             (b.USER_ID = :userId AND b.BLOCKED_USER_ID = peer.USER_ID)
+             OR (b.USER_ID = peer.USER_ID AND b.BLOCKED_USER_ID = :userId)
+           WHERE peer.CHAT_ID = c.CHAT_ID AND peer.USER_ID <> :userId
+         ) THEN 1 ELSE 0 END AS IS_BLOCKED
+       FROM CHAT_MEMBER cm
+       JOIN CHAT c ON c.CHAT_ID = cm.CHAT_ID
+       LEFT JOIN GROUP_METADATA gm ON gm.CHAT_ID = c.CHAT_ID
+       WHERE cm.CHAT_ID = :chatId AND cm.USER_ID = :userId
+         AND cm.LEFT_AT IS NULL`,
       { chatId: Number(chatId), userId: Number(userId) },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
-    return rows.length > 0;
+    const membership = rows[0];
+    if (!membership || membership.IS_BLOCKED) return false;
+    if (membership.CHAT_TYPE !== "GROUP") return true;
+    return await canMemberSendInGroup(
+      connection,
+      Number(chatId),
+      Number(userId),
+      membership.ROLE,
+      membership.RESTRICT_MESSAGING ?? "N",
+    );
   } catch (error) {
-    console.warn("[Socket] Block check failed:", error.message);
+    console.warn("[Socket] Typing permission check failed:", error.message);
     return false;
   } finally {
     if (connection) await connection.close().catch(() => {});
@@ -444,7 +465,7 @@ export const initializeSocket = (server) => {
         typingChats.has(chatId) === isTyping
       )
         return;
-      if (isTyping && (await isDirectChatBlocked(chatId, userId))) return;
+      if (isTyping && !(await canSendTyping(chatId, userId))) return;
       if (!socket.connected || !socket.rooms.has(`chat_${chatId}`)) return;
       if (typingChats.has(chatId) === isTyping) return;
       if (isTyping) typingChats.add(chatId);

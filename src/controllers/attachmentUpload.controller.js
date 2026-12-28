@@ -23,6 +23,32 @@ class UploadError extends Error {
   }
 }
 
+const imageMimeExt = {
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/heic": "heic",
+  "image/heif": "heif",
+  "image/bmp": "bmp",
+  "image/avif": "avif",
+  "image/tiff": "tif",
+  "image/tif": "tif",
+};
+
+// ensure uploaded image filenames retain a matching extension when the client leaf omits one
+function normalizeUploadFilename(filename, mimeType, kind) {
+  const rawName = String(filename || "").trim();
+  if (rawName.includes(".")) return rawName;
+  if (kind === "image") {
+    const cleanMime = String(mimeType || "").toLowerCase().split(";")[0].trim();
+    const ext = imageMimeExt[cleanMime] || "jpg";
+    return `${rawName || "image"}.${ext}`;
+  }
+  return rawName || "file";
+}
+
 // stage only a bounded file so rejected bytes never reach cloud storage
 export async function receiveAttachment(req, path, signal) {
   let parser;
@@ -51,14 +77,15 @@ export async function receiveAttachment(req, path, signal) {
   });
   parser.on("file", (field, file, { filename, mimeType }) => {
     const kind =
-      field === "file" && filename ? classifyMedia(filename, mimeType) : null;
+      field === "file" ? classifyMedia(filename || "", mimeType) : null;
     if (!kind) {
       rejectFile(new UploadError(415, "This file type is not supported."));
       file.resume();
       return;
     }
 
-    received = { filename, mimeType, kind, bytes: 0 };
+    const safeFilename = normalizeUploadFilename(filename, mimeType, kind);
+    received = { filename: safeFilename, mimeType, kind, bytes: 0 };
     const sizeCheck = new Transform({
       transform(chunk, encoding, callback) {
         received.bytes += chunk.length;
