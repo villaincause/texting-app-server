@@ -6,7 +6,6 @@ import {
   emitGroupActivity,
   getUserDisplayName,
   insertGroupActivity,
-  parseSilentFlag,
 } from "../utils/systemActivity.js";
 import {
   DEFAULT_MEMBER_PERMISSIONS,
@@ -18,6 +17,35 @@ import {
   respondRoleError,
   validateRoleIdentity,
 } from "../utils/groupRoles.js";
+
+// defaults to silent when the caller omits the flag, while honoring explicit false
+function parseSilentFlag(req) {
+  const raw =
+    req?.body?.silent !== undefined
+      ? req.body.silent
+      : req?.query?.silent !== undefined
+        ? req.query.silent
+        : readQueryFlag(req);
+  if (raw === undefined || raw === null) return true;
+  if (typeof raw === "string") {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === "") return true;
+    return normalized !== "false" && normalized !== "0";
+  }
+  return raw !== false && raw !== 0;
+}
+
+function readQueryFlag(req) {
+  if (!req?.url) return undefined;
+  try {
+    const value = new URL(req.url, "http://localhost").searchParams.get(
+      "silent",
+    );
+    return value === null ? undefined : value;
+  } catch {
+    return undefined;
+  }
+}
 
 function emitRolesUpdated(chatId) {
   try {
@@ -202,6 +230,7 @@ export async function handleGroupRoles(req, res, chatId, section, id) {
               chatId,
               senderId: userId,
               text: `${actorName} assigned ${roleName} to ${memberName}.`,
+              excludeUserId: userId,
             }),
           );
         }
@@ -213,6 +242,7 @@ export async function handleGroupRoles(req, res, chatId, section, id) {
               chatId,
               senderId: userId,
               text: `${actorName} removed ${roleName} from ${memberName}.`,
+              excludeUserId: userId,
             }),
           );
         }
@@ -254,6 +284,7 @@ export async function handleGroupRoles(req, res, chatId, section, id) {
           chatId,
           senderId: userId,
           text: `${actorName} deleted the role ${roleRow.NAME}.`,
+          excludeUserId: userId,
         });
       }
       await connection.commit();

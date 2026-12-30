@@ -43,7 +43,7 @@ export async function getUserDisplayName(connection, userId, options = dbOptions
 // inserts an encrypted group activity row using MESSAGE_TYPE='TEXT' inside the caller's transaction
 export async function insertGroupActivity(
   connection,
-  { chatId, senderId, text, notify = true },
+  { chatId, senderId, text, notify = true, excludeUserId = null },
 ) {
   const numericChatId = Number(chatId);
   const numericSenderId = Number(senderId);
@@ -86,6 +86,7 @@ export async function insertGroupActivity(
         chatId: numericChatId,
         type: "GROUP_UPDATE",
         body: text,
+        excludeUserId,
       })
     : [];
 

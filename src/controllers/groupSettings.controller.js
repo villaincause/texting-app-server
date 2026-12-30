@@ -362,6 +362,7 @@ export async function updateGroupMember(req, res, chatId, targetUserId) {
             chatId,
             senderId: userId,
             text: `${actorName} removed ${targetName}.`,
+            excludeUserId: userId,
           });
         }
         return {

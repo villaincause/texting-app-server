@@ -358,6 +358,7 @@ export const addGroupMember = async (req, res, body, userId, chatId) => {
         chatId: Number(chatId),
         senderId: Number(userId),
         text: `${actorName} added ${memberName}.`,
+        excludeUserId: Number(userId),
       });
     }
 

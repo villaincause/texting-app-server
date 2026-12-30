@@ -4,7 +4,7 @@ import { getConnection } from "../config/database.js";
 import { getIO } from "../socket/socket.js";
 
 const announcementTypes =
-  "('NOTICE', 'ANNOUNCEMENT', 'ASSIGNMENT', 'ASSIGNMENT_REMINDER', 'GROUP_UPDATE')";
+  "('NOTICE', 'ANNOUNCEMENT', 'ASSIGNMENT', 'ASSIGNMENT_REMINDER')";
 const announcementMembership = `
   AND TYPE IN ${announcementTypes}
   AND (CHAT_ID IS NULL OR EXISTS (

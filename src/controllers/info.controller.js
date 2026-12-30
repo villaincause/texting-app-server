@@ -1665,6 +1665,17 @@ export async function handleSubmitAssignment(req, res, assignmentId) {
       type: "TEXT",
       recipients,
     });
+    // attach submission link for live chat clients
+    chatMessage.SUBMISSION_REF = {
+      assignmentId: Number(assignmentId),
+      assignmentTitle: assignment.TITLE || "",
+      groupType,
+      searchQuery:
+        submittedIdentifier ||
+        chatMessage.SENDER_FULL_NAME ||
+        chatMessage.SENDER_USERNAME ||
+        "",
+    };
 
     const sql = `
       MERGE INTO ASSIGNMENT_SUBMISSION target

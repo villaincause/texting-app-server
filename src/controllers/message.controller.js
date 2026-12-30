@@ -716,11 +716,23 @@ export async function handleGetMessages(req, res, chatId) {
         attachmentBinds[`id${index}`] = id;
       });
 
-      const attachmentResult = await connection.execute(
-        attachmentSql,
-        attachmentBinds,
-        { outFormat: oracledb.OUT_FORMAT_OBJECT },
-      );
+      const [attachmentResult, submissionResult] = await Promise.all([
+        connection.execute(attachmentSql, attachmentBinds, {
+          outFormat: oracledb.OUT_FORMAT_OBJECT,
+        }),
+        connection.execute(
+          `SELECT s.MESSAGE_ID, s.ASSIGNMENT_ID, s.SUBMITTED_IDENTIFIER,
+                  a.TITLE AS ASSIGNMENT_TITLE, gm.GROUP_TYPE,
+                  u.FULL_NAME AS STUDENT_NAME, u.USERNAME AS STUDENT_USERNAME
+           FROM ASSIGNMENT_SUBMISSION s
+           JOIN ASSIGNMENT a ON a.ASSIGNMENT_ID = s.ASSIGNMENT_ID
+           JOIN USERS u ON u.USER_ID = s.USER_ID
+           LEFT JOIN GROUP_METADATA gm ON gm.CHAT_ID = a.CHAT_ID
+           WHERE s.MESSAGE_ID IN (${messageIds.map((_, i) => `:id${i}`).join(",")})`,
+          attachmentBinds,
+          { outFormat: oracledb.OUT_FORMAT_OBJECT },
+        ),
+      ]);
 
       const attachmentMap = {};
       attachmentResult.rows.forEach((att) => {
@@ -733,6 +745,20 @@ export async function handleGetMessages(req, res, chatId) {
         });
       });
 
+      const submissionMap = {};
+      submissionResult.rows.forEach((row) => {
+        submissionMap[row.MESSAGE_ID] = {
+          assignmentId: Number(row.ASSIGNMENT_ID),
+          assignmentTitle: row.ASSIGNMENT_TITLE || "",
+          groupType: row.GROUP_TYPE || "STUDY",
+          searchQuery:
+            row.SUBMITTED_IDENTIFIER ||
+            row.STUDENT_NAME ||
+            row.STUDENT_USERNAME ||
+            "",
+        };
+      });
+
       messages.forEach((m) => {
         const noticeType = getNoticeMessageType(m.MESSAGE_TEXT);
         if (noticeType) m.MESSAGE_TYPE = noticeType;
@@ -741,6 +767,9 @@ export async function handleGetMessages(req, res, chatId) {
           m.ATTACHMENTS = [];
         } else {
           m.ATTACHMENTS = attachmentMap[m.MESSAGE_ID] || [];
+          if (submissionMap[m.MESSAGE_ID]) {
+            m.SUBMISSION_REF = submissionMap[m.MESSAGE_ID];
+          }
         }
       });
     }

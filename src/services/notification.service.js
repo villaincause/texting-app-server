@@ -33,6 +33,7 @@ export async function saveGroupNotifications(
     noticeId = null,
     assignmentId = null,
     recipients = null,
+    excludeUserId = null,
   },
 ) {
   const { rows: members } = await conn.execute(
@@ -44,9 +45,14 @@ export async function saveGroupNotifications(
     { chatId },
     { autoCommit: false, outFormat: oracledb.OUT_FORMAT_OBJECT },
   );
-  const rows = recipients
-    ? members.filter(({ USER_ID }) => recipients.includes(Number(USER_ID)))
-    : members;
+  const rows = (
+    recipients
+      ? members.filter(({ USER_ID }) => recipients.includes(Number(USER_ID)))
+      : members
+  ).filter(
+    ({ USER_ID }) =>
+      excludeUserId == null || Number(USER_ID) !== Number(excludeUserId),
+  );
   if (!rows.length) return [];
 
   const safeBody = typeof body === "string" ? decodeChatMessageText(body) : body;
