@@ -65,7 +65,7 @@ export function decryptText(cipherText) {
   try {
     const parts = text.split(":");
     if (parts.length !== 5) {
-      return text;
+      return "[Encrypted content unavailable]";
     }
 
     const [, , ivBase64, tagBase64, dataBase64] = parts;

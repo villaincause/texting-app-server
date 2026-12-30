@@ -706,6 +706,100 @@ function unwrapStoredUrl(raw) {
   return decrypted.trim();
 }
 
+// derives a saved audience role id per assignment from stored audience user ids
+async function loadAudienceRoleIdsMap(connection, chatId, assignmentsMap) {
+  const assignmentIds = Array.from(assignmentsMap.keys());
+  if (assignmentIds.length === 0) return new Map();
+
+  const placeholders = assignmentIds.map((_, index) => `:aid${index}`);
+  const binds = {};
+  assignmentIds.forEach((aid, index) => {
+    binds[`aid${index}`] = Number(aid);
+  });
+
+  const [audienceRes, roleMembersRes, adminRes] = await Promise.all([
+    connection.execute(
+      `SELECT POST_ID, USER_ID FROM GROUP_POST_AUDIENCE
+       WHERE POST_TYPE = 'ASSIGNMENT' AND POST_ID IN (${placeholders.join(", ")})`,
+      binds,
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    ),
+    connection.execute(
+      `SELECT cmr.ROLE_ID, cmr.USER_ID
+       FROM CHAT_MEMBER_ROLE cmr
+       JOIN CHAT_MEMBER cm ON cm.CHAT_ID = cmr.CHAT_ID
+         AND cm.USER_ID = cmr.USER_ID AND cm.LEFT_AT IS NULL
+       WHERE cmr.CHAT_ID = :chatId`,
+      { chatId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    ),
+    connection.execute(
+      `SELECT USER_ID FROM CHAT_MEMBER
+       WHERE CHAT_ID = :chatId AND ROLE = 'ADMIN' AND LEFT_AT IS NULL`,
+      { chatId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    ),
+  ]);
+
+  const audienceByAssignment = new Map();
+  for (const row of audienceRes.rows) {
+    const key = Number(row.POST_ID);
+    if (!audienceByAssignment.has(key)) audienceByAssignment.set(key, new Set());
+    audienceByAssignment.get(key).add(Number(row.USER_ID));
+  }
+
+  const roleMembers = new Map();
+  for (const row of roleMembersRes.rows) {
+    const key = Number(row.ROLE_ID);
+    if (!roleMembers.has(key)) roleMembers.set(key, new Set());
+    roleMembers.get(key).add(Number(row.USER_ID));
+  }
+
+  const adminIds = new Set(adminRes.rows.map((row) => Number(row.USER_ID)));
+
+  // audience rows store recipients, not the role, so only match when one role explains them exactly
+  const roleIdByAssignment = new Map();
+  for (const [aid, item] of assignmentsMap.entries()) {
+    const key = Number(aid);
+    const audienceIds = audienceByAssignment.get(key);
+    if (!audienceIds || audienceIds.size === 0) {
+      roleIdByAssignment.set(key, null);
+      continue;
+    }
+
+    const allowedExtras = new Set(adminIds);
+    if (item.createdBy != null) allowedExtras.add(Number(item.createdBy));
+
+    const candidates = [];
+    for (const [roleId, members] of roleMembers.entries()) {
+      if (members.size === 0) continue;
+      let containsAll = true;
+      for (const memberId of members) {
+        if (!audienceIds.has(memberId)) {
+          containsAll = false;
+          break;
+        }
+      }
+      if (!containsAll) continue;
+      const extras = Array.from(audienceIds).filter(
+        (uid) => !members.has(uid),
+      );
+      if (
+        extras.length === 0 ||
+        (extras.length === 1 && allowedExtras.has(extras[0]))
+      ) {
+        candidates.push(roleId);
+      }
+    }
+    roleIdByAssignment.set(
+      key,
+      candidates.length === 1 ? candidates[0] : null,
+    );
+  }
+
+  return roleIdByAssignment;
+}
+
 export async function handleGetAssignments(req, res, chatId) {
   const userId = req.user?.userId || req.userId;
   let connection;
@@ -788,11 +882,12 @@ export async function handleGetAssignments(req, res, chatId) {
 
     const assignmentIds = Array.from(assignmentsMap.keys());
     if (assignmentIds.length > 0) {
-      const [memberRole, viewerRoleIdsMap, submissionCountMap] =
+      const [memberRole, viewerRoleIdsMap, submissionCountMap, audienceRoleIdsMap] =
         await Promise.all([
           getUserRole(connection, chatId, userId),
           loadViewerRoleIdsMap(connection, assignmentIds),
           loadSubmissionCountMap(connection, assignmentIds),
+          loadAudienceRoleIdsMap(connection, chatId, assignmentsMap),
         ]);
       const [perms, memberRoleIds] = await Promise.all([
         memberRole
@@ -806,6 +901,7 @@ export async function handleGetAssignments(req, res, chatId) {
       for (const [aid, item] of assignmentsMap.entries()) {
         const viewerRoleIds = viewerRoleIdsMap.get(Number(aid)) || [];
         item.viewerRoleIds = viewerRoleIds;
+        item.roleId = audienceRoleIdsMap.get(Number(aid)) ?? null;
         item.submissionCount = submissionCountMap.get(Number(aid)) || 0;
         item.canViewSubmissions = evaluateSubmissionVisibility({
           visibility: item.submissionVisibility,
@@ -1098,7 +1194,7 @@ export async function handleUpdateAssignment(req, res, assignmentId) {
 
     const isCreator = Number(existing.CREATED_BY) === Number(userId);
     const isAdmin = existing.MEMBER_ROLE === "ADMIN";
-    if (!isCreator && !isAdmin) {
+    if (!existing.MEMBER_ROLE || (!isCreator && !isAdmin)) {
       res.writeHead(403, { "Content-Type": "application/json" });
       return res.end(
         JSON.stringify({
@@ -1310,7 +1406,7 @@ export async function handleDeleteAssignment(req, res, assignmentId) {
 
     const isCreator = Number(existing.CREATED_BY) === Number(userId);
     const isAdmin = existing.MEMBER_ROLE === "ADMIN";
-    if (!isCreator && !isAdmin) {
+    if (!existing.MEMBER_ROLE || (!isCreator && !isAdmin)) {
       res.writeHead(403, { "Content-Type": "application/json" });
       return res.end(
         JSON.stringify({
@@ -1340,43 +1436,12 @@ export async function handleDeleteAssignment(req, res, assignmentId) {
       .filter(Boolean);
     const deletedSubmissionsCount = subRes.rows.length;
 
-    // dm attachment paths are encrypted with random ivs, so compare decrypted urls/asset keys in js
-    const dmReferencedUrls = new Set();
-    const dmReferencedAssetKeys = new Set();
-    if (submissionUrls.length > 0) {
-      const dmAttRes = await connection.execute(
-        `SELECT att.FILE_PATH
-         FROM ATTACHMENT att
-         JOIN MESSAGE m ON m.MESSAGE_ID = att.MESSAGE_ID
-         JOIN CHAT c ON c.CHAT_ID = m.CHAT_ID
-         WHERE c.CHAT_TYPE = 'DIRECT'
-           AND att.FILE_PATH IS NOT NULL`,
-        {},
-        { outFormat: oracledb.OUT_FORMAT_OBJECT },
-      );
-      for (const row of dmAttRes.rows) {
-        const plainUrl = unwrapStoredUrl(row.FILE_PATH);
-        if (!plainUrl) continue;
-        dmReferencedUrls.add(plainUrl);
-        const parsed = parseCloudinaryAsset(plainUrl);
-        if (parsed) {
-          dmReferencedAssetKeys.add(`${parsed.resourceType}:${parsed.publicId}`);
-        }
-      }
-    }
-
-    const deletableSubmissionUrls = submissionUrls.filter((url) => {
-      if (dmReferencedUrls.has(url)) return false;
-      const parsed = parseCloudinaryAsset(url);
-      if (
-        parsed &&
-        dmReferencedAssetKeys.has(`${parsed.resourceType}:${parsed.publicId}`)
-      ) {
-        return false;
-      }
-      return true;
-    });
-
+    // delete first so the assignment's own attachment/submission rows are already gone before scanning references
+    await connection.execute(
+      `DELETE FROM GROUP_POST_AUDIENCE WHERE POST_TYPE = 'ASSIGNMENT' AND POST_ID = :assignmentId`,
+      { assignmentId: id },
+      { autoCommit: false },
+    );
     await connection.execute(
       `DELETE FROM ASSIGNMENT WHERE ASSIGNMENT_ID = :assignmentId`,
       { assignmentId: id },
@@ -1384,7 +1449,73 @@ export async function handleDeleteAssignment(req, res, assignmentId) {
     );
     await connection.commit();
 
-    const urlsToDestroy = [...attachmentUrls, ...deletableSubmissionUrls];
+    const candidateUrls = [...attachmentUrls, ...submissionUrls];
+    let urlsToDestroy = [];
+    if (candidateUrls.length > 0) {
+      // surviving group timeline/chat message attachments and notice attachments may still share these assets
+      const [msgAttRes, noticeAttRes, assignAttRes, assignSubRes] =
+        await Promise.all([
+          connection.execute(
+            `SELECT FILE_PATH FROM ATTACHMENT WHERE FILE_PATH IS NOT NULL`,
+            {},
+            { outFormat: oracledb.OUT_FORMAT_OBJECT },
+          ),
+          connection.execute(
+            `SELECT FILE_PATH FROM NOTICE_ATTACHMENT WHERE FILE_PATH IS NOT NULL`,
+            {},
+            { outFormat: oracledb.OUT_FORMAT_OBJECT },
+          ),
+          connection.execute(
+            `SELECT FILE_PATH FROM ASSIGNMENT_ATTACHMENT WHERE FILE_PATH IS NOT NULL`,
+            {},
+            { outFormat: oracledb.OUT_FORMAT_OBJECT },
+          ),
+          connection.execute(
+            `SELECT FILE_URL AS FILE_PATH FROM ASSIGNMENT_SUBMISSION WHERE FILE_URL IS NOT NULL`,
+            {},
+            { outFormat: oracledb.OUT_FORMAT_OBJECT },
+          ),
+        ]);
+
+      const referencedUrls = new Set();
+      const referencedAssetKeys = new Set();
+      let hasUndecryptableReference = false;
+      for (const row of [
+        ...msgAttRes.rows,
+        ...noticeAttRes.rows,
+        ...assignAttRes.rows,
+        ...assignSubRes.rows,
+      ]) {
+        const rawPath = row.FILE_PATH;
+        if (!rawPath) continue;
+        const plainUrl = unwrapStoredUrl(rawPath);
+        if (!plainUrl) {
+          // an uninspectable referencing row must never lead to deleting a live asset
+          hasUndecryptableReference = true;
+          console.warn(
+            "[Assignment Delete] Skipping Cloudinary cleanup: undecryptable attachment reference found",
+          );
+          continue;
+        }
+        referencedUrls.add(plainUrl);
+        const parsed = parseCloudinaryAsset(plainUrl);
+        if (parsed) {
+          referencedAssetKeys.add(`${parsed.resourceType}:${parsed.publicId}`);
+        }
+      }
+
+      if (!hasUndecryptableReference) {
+        urlsToDestroy = candidateUrls.filter((url) => {
+          if (referencedUrls.has(url)) return false;
+          const parsed = parseCloudinaryAsset(url);
+          return !(
+            parsed &&
+            referencedAssetKeys.has(`${parsed.resourceType}:${parsed.publicId}`)
+          );
+        });
+      }
+    }
+
     if (urlsToDestroy.length > 0) {
       await destroyCloudinaryAssets(urlsToDestroy);
     }
@@ -1833,6 +1964,7 @@ export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
       assignmentId: row.ASSIGNMENT_ID,
       studentId: row.STUDENT_ID,
       studentName: row.STUDENT_NAME || row.STUDENT_USERNAME,
+      studentUsername: row.STUDENT_USERNAME || null,
       fileUrl: row.FILE_URL,
       filePath: row.FILE_URL,
       fileName: row.FILE_NAME,

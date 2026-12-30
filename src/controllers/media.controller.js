@@ -4,6 +4,7 @@ import { markDatabaseError } from "../utils/database-error.js";
 import cloudinary from "../config/cloudinary.js";
 import { config } from "../config/env.js";
 import { resolveByteRange, sliceByteStream } from "../utils/mediaRange.js";
+import { authorizeMediaRequest } from "../middleware/mediaAuth.js";
 
 const MAX_IMAGE_SIZE = 12 * 1024 * 1024; // 12 MB
 
@@ -11,6 +12,7 @@ const ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
 // Stream/proxy media files with proper HTTP 206 byte-range support (iOS CoreMedia) & Cloudinary PDF ACL bypass
 export const handleGetMediaFile = async (req, res) => {
+  if (!authorizeMediaRequest(req, res)) return;
   const controller = new AbortController();
   const onClose = () => controller.abort();
   res.once("close", onClose);
@@ -104,12 +106,43 @@ export const handleGetMediaFile = async (req, res) => {
     const contentType =
       fetchRes.headers.get("content-type") || "application/octet-stream";
     const fileName = customName || "attachment";
+    const inlineRequested = parsedUrl.searchParams.get("inline") === "1";
+    const downloadRequested = parsedUrl.searchParams.get("download") === "1";
 
-    res.setHeader("Content-Type", contentType);
+    // strip CRLF, quotes and backslashes before sanitizing the header filename
+    const sanitizedName = fileName
+      .replace(/[\r\n]+/g, "")
+      .replace(/["\\]/g, "")
+      .replace(/[^a-zA-Z0-9._ -]/g, "_")
+      .trim()
+      .slice(0, 180);
+    const safeName = sanitizedName || "attachment";
+    const nameLower = safeName.toLowerCase();
+    const pathLower = target.pathname.toLowerCase();
+    const isPdf =
+      contentType.toLowerCase().includes("application/pdf") ||
+      nameLower.endsWith(".pdf") ||
+      pathLower.endsWith(".pdf");
+    const isOffice =
+      /\.(docx?|xlsx?|pptx?)$/.test(nameLower) ||
+      /\.(docx?|xlsx?|pptx?)$/.test(pathLower);
+    const serveInlinePdf = isPdf && inlineRequested && !downloadRequested;
+    const asAttachment =
+      downloadRequested || isOffice || (isPdf && !inlineRequested);
+
+    res.setHeader(
+      "Content-Type",
+      serveInlinePdf ? "application/pdf" : contentType,
+    );
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Content-Security-Policy", "sandbox");
-    const safeName = fileName.replace(/[^a-zA-Z0-9._ -]/g, "_");
-    res.setHeader("Content-Disposition", `inline; filename="${safeName}"`);
+    // sandbox is unnecessary for inline PDFs and blocks their rendering
+    if (!serveInlinePdf) {
+      res.setHeader("Content-Security-Policy", "sandbox");
+    }
+    res.setHeader(
+      "Content-Disposition",
+      `${asAttachment ? "attachment" : "inline"}; filename="${safeName}"`,
+    );
 
     const contentLength = fetchRes.headers.get("content-length");
     const contentRange = fetchRes.headers.get("content-range");

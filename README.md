@@ -18,8 +18,9 @@
 
 - Phone-based registration and sign-in, profile and phone privacy settings, contact sync, blocking, and revocable device sessions.
 - Direct and group chats with replies, mentions, forwarding, edits, deletion, starred messages, shared resources, and chat wallpapers.
-- Group administration, custom roles, and audience selection for messages, notices, and assignments.
-- Assignment submissions, submission review, locking, due-date reminders, and an announcements inbox.
+- Group administration with `ADMIN`-only roles (no `OWNER`), sole-admin exit protection (`SOLE_ADMIN_CANNOT_LEAVE`), multi-role members (`CHAT_MEMBER_ROLE`), audience selection for messages, notices, and assignments, and optional group messaging restrictions (`MESSAGING_RESTRICTED`) with per-role restricted-send permission.
+- Silent group-event system messages (send `silent=1` or `{"silent": true}` to suppress the system message and notifications), plus study/work group terminology (`STUDY` vs `WORK`, shown as Assignment(s) vs Task(s)).
+- Assignment submissions with required submitter fields (ID, section, department, note), submission visibility (`CREATOR_ONLY`, `SELECTED_ROLES`, `ROLE_DEFAULT`), review and rejection, locking, due-date reminders, and an announcements inbox.
 - Media uploads and byte-range streaming, live chat and presence events, unread counts, Expo push notifications, and chat or account mute settings.
 
 ## Architecture
@@ -71,6 +72,9 @@ Set `EXPO_PUBLIC_API_URL=http://YOUR_SERVER_IP:5000` in the frontend environment
 | [`20261226_notification_notice_id.sql`](migrations/20261226_notification_notice_id.sql) | Notification-to-notice references |
 | [`20261227_device_sessions_and_notification_mute.sql`](migrations/20261227_device_sessions_and_notification_mute.sql) | Session revocation, device details, and account-wide notification mute |
 | [`20261228_assignment_attachments_and_file_type_sync.sql`](migrations/20261228_assignment_attachments_and_file_type_sync.sql) | Idempotent `ASSIGNMENT_ATTACHMENT` table and `FILE_TYPE VARCHAR2(150)` widening |
+| [`20261229_merge_owner_to_admin_and_multi_role.sql`](migrations/20261229_merge_owner_to_admin_and_multi_role.sql) | `OWNER` merged into `ADMIN` (`CK_CM_ROLE`), `ADMIN_TITLE`, `GROUP_ROLE` permission flags, `CHAT_MEMBER_ROLE` junction table, legacy `CUSTOM_ROLE_ID` dropped |
+| [`20261230_group_messaging_restrictions.sql`](migrations/20261230_group_messaging_restrictions.sql) | `GROUP_METADATA.RESTRICT_MESSAGING` and `GROUP_ROLE.ALLOW_RESTRICTED_SEND` flags |
+| [`20261231_assignment_config_and_submission_fields.sql`](migrations/20261231_assignment_config_and_submission_fields.sql) | Assignment submission config columns, `ASSIGNMENT_SUBMISSION_VIEWER`, and submission metadata/rejection columns |
 
 ### Environment variables
 
@@ -172,7 +176,13 @@ curl -X POST http://localhost:5000/api/messages \
 | GET | `/api/assignments/:assignmentId/submissions` | Review submissions with the required group permissions. |
 | PATCH | `/api/assignments/:assignmentId/lock` | Change the assignment's lock state. |
 
-`POST /api/groups/:chatId/members` and `POST /api/groups/:chatId/assignments` also exist and use the group controller. The chat-scoped endpoints integrate with the group timeline and audience selection. Group owner, admin, and member permissions govern management actions. Custom roles can determine which members receive selected messages, notices, and assignments.
+`POST /api/groups/:chatId/members` and `POST /api/groups/:chatId/assignments` also exist and use the group controller. The chat-scoped endpoints integrate with the group timeline and audience selection.
+
+Group management uses `ADMIN` and `MEMBER` roles only; the legacy `OWNER` role was merged into `ADMIN`, and the last remaining admin cannot leave or be demoted (`SOLE_ADMIN_CANNOT_LEAVE`). Members can hold multiple custom roles through `CHAT_MEMBER_ROLE`. Custom roles carry permission flags (`CAN_VIEW_SUBMISSIONS`, `CAN_SEND_MESSAGES`, `CAN_MANAGE_TASKS`, `CAN_MANAGE_ROLES`, `CAN_MANAGE_MEMBERS`, `ALLOW_RESTRICTED_SEND`) and can determine which members receive selected messages, notices, and assignments. When a group enables `RESTRICT_MESSAGING`, members without a role that allows restricted send get HTTP 403 with code `MESSAGING_RESTRICTED`.
+
+Group events (member, role, and settings changes) post a system message unless the caller sends `silent=1` or `{"silent": true}`, which suppresses the system message and its notifications. Studied groups use `STUDY` and display Assignment/Assignments, while `WORK` groups use Task/Tasks.
+
+Assignments support `ALLOW_LATE`, required submitter fields (`REQUIRE_SUBMITTER_ID`, `REQUIRE_SECTION`, `REQUIRE_DEPARTMENT`), and `SUBMISSION_VISIBILITY` (`CREATOR_ONLY`, `SELECTED_ROLES` via `ASSIGNMENT_SUBMISSION_VIEWER`, or `ROLE_DEFAULT`). Submissions store `SUBMITTED_IDENTIFIER`, `SUBMITTED_SECTION`, `SUBMITTED_DEPARTMENT`, a linked `MESSAGE_ID`, and review state (`STATUS` `SUBMITTED`/`REJECTED`, `REJECTION_NOTE`, `REJECTED_BY`, `REJECTED_AT`). Reviewing or rejecting a submission from a blocked user returns HTTP 403 with code `USER_BLOCKED`.
 
 ### Media
 
@@ -180,7 +190,7 @@ curl -X POST http://localhost:5000/api/messages \
 | --- | --- | --- |
 | POST | `/api/media/attachments` | Bearer token and one `multipart/form-data` part named `file`. Returns Cloudinary metadata with HTTP 201. |
 | POST | `/api/media/profile-picture` | JSON with base64 `image` and `mimeType`. Supports JPEG, PNG, and WebP up to 5 MiB. |
-| GET | `/api/media/file`, `/api/media/download`, `/api/media/proxy` | URL-encoded `url` and optional `name`. Streams eligible URLs from the configured Cloudinary account and supports HTTP byte ranges. |
+| GET | `/api/media/file`, `/api/media/download`, `/api/media/proxy` | URL-encoded `url` and optional `name`. Streams eligible URLs from the configured Cloudinary account and supports HTTP byte ranges. `?inline=1` serves PDFs for inline preview; `?download=1` and Office files (`.doc/.docx/.xls/.xlsx/.ppt/.pptx`) are served as attachments with CRLF-safe sanitized filenames. |
 
 Attachment limits are **5 MiB** for images, **25 MiB** for video, and **12 MiB** each for audio and documents. The server checks the filename extension and MIME type, stages uploads in the system temporary directory, and allows one active attachment upload per user per process. The upload endpoint returns asset metadata. To send the asset as a message, pass its `secure_url` as an attachment's `url` in `POST /api/messages`.
 
