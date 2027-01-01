@@ -1,4 +1,5 @@
 import { markDatabaseError } from "../utils/database-error.js";
+import bcrypt from "bcrypt";
 import oracledb from "oracledb";
 import { config } from "../config/env.js";
 import { getConnection } from "../config/database.js";
@@ -490,5 +491,109 @@ export async function handleGetBlockedUsers(req, res) {
     );
   } finally {
     if (connection) await connection.close().catch(console.error);
+  }
+}
+
+// Change Current User Password
+export async function handleChangePassword(req, res) {
+  const userId = req.user?.userId;
+
+  if (!userId) {
+    res.writeHead(401, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Unauthorized" }));
+  }
+
+  const { currentPassword, newPassword } = req.body || {};
+
+  if (typeof currentPassword !== "string" || currentPassword.length === 0) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Current password is required." }));
+  }
+
+  if (
+    typeof newPassword !== "string" ||
+    newPassword.length < 8 ||
+    newPassword.length > 20
+  ) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(
+      JSON.stringify({
+        error: "New password must be between 8 and 20 characters.",
+      }),
+    );
+  }
+
+  if (newPassword === currentPassword) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(
+      JSON.stringify({
+        error: "New password must be different from your current password.",
+      }),
+    );
+  }
+
+  let connection;
+  try {
+    connection = await getConnection();
+
+    const result = await connection.execute(
+      `SELECT USER_ID, PASSWORD_HASH, ACCOUNT_STATUS
+       FROM USERS
+       WHERE USER_ID = :userId`,
+      { userId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT },
+    );
+
+    if (!result.rows || result.rows.length === 0) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "User not found." }));
+    }
+
+    const user = result.rows[0];
+    if (user.ACCOUNT_STATUS !== "ACTIVE") {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      return res.end(
+        JSON.stringify({ error: "Account is deactivated or suspended." }),
+      );
+    }
+
+    const isValid =
+      typeof user.PASSWORD_HASH === "string" &&
+      (await bcrypt.compare(currentPassword, user.PASSWORD_HASH));
+
+    if (!isValid) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      return res.end(
+        JSON.stringify({ error: "Current password is incorrect." }),
+      );
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+    const updateResult = await connection.execute(
+      `UPDATE USERS
+       SET PASSWORD_HASH = :passwordHash
+       WHERE USER_ID = :userId AND ACCOUNT_STATUS = 'ACTIVE'`,
+      { passwordHash, userId },
+      { autoCommit: true },
+    );
+
+    if (!updateResult.rowsAffected) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "User not found." }));
+    }
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(
+      JSON.stringify({ message: "Password updated successfully." }),
+    );
+  } catch (err) {
+    console.error("Change Password Error:", err.code || err.name || err.message);
+    markDatabaseError(res, err);
+    res.writeHead(500, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "Failed to change password." }));
+  } finally {
+    if (connection) {
+      await connection.close().catch(console.error);
+    }
   }
 }

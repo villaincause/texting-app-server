@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node src/app.js",
     "dev": "nodemon src/app.js",
+    "migrate": "node migrations/run-migrations.js",
     "test": "node --experimental-test-module-mocks --test test/*.test.js",
     "format": "prettier --write .",
     "format:check": "prettier --check ."

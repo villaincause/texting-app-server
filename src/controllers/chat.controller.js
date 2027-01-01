@@ -209,6 +209,7 @@ export async function handleGetUserChats(req, res) {
         c.CHAT_TYPE,
         c.TITLE,
         cm.ROLE AS MY_ROLE,
+        cm.LAST_REACTION_SEEN_AT,
         c.WALLPAPER,
         c.CREATED_AT,
         CASE WHEN c.CHAT_TYPE = 'GROUP' THEN (
@@ -258,7 +259,15 @@ export async function handleGetUserChats(req, res) {
           SELECT 1 FROM BLOCKED_USER b
           WHERE b.USER_ID = u.USER_ID AND b.BLOCKED_USER_ID = :userId
         ) THEN 1 ELSE 0 END AS BLOCKED_BY_OTHER,
-        saved.SAVED_NAME AS SAVED_CONTACT_NAME
+        saved.SAVED_NAME AS SAVED_CONTACT_NAME,
+        lr.REACTION AS LAST_REACTION_EMOJI,
+        lr.CREATED_AT AS LAST_REACTION_AT,
+        lr.REACTION_USER_ID,
+        lr.REACTION_MESSAGE_ID,
+        lr.REACTION_USER_NAME,
+        lr.REACTION_USERNAME,
+        lr.REACTION_MESSAGE_TEXT,
+        lr.REACTION_MESSAGE_TYPE
       FROM CHAT c
       JOIN CHAT_MEMBER cm ON c.CHAT_ID = cm.CHAT_ID
       LEFT JOIN GROUP_METADATA gm ON c.CHAT_ID = gm.CHAT_ID
@@ -273,6 +282,26 @@ export async function handleGetUserChats(req, res) {
         FETCH FIRST 1 ROW ONLY
       ) lm
       OUTER APPLY (
+        SELECT r.REACTION, r.CREATED_AT, r.USER_ID AS REACTION_USER_ID,
+               r.MESSAGE_ID AS REACTION_MESSAGE_ID,
+               ru.FULL_NAME AS REACTION_USER_NAME,
+               ru.USERNAME AS REACTION_USERNAME,
+               rm.MESSAGE_TEXT AS REACTION_MESSAGE_TEXT,
+               rm.MESSAGE_TYPE AS REACTION_MESSAGE_TYPE
+        FROM MESSAGE_REACTION r
+        JOIN USERS ru ON ru.USER_ID = r.USER_ID
+        JOIN MESSAGE rm ON rm.MESSAGE_ID = r.MESSAGE_ID
+        WHERE rm.CHAT_ID = c.CHAT_ID
+          AND r.USER_ID <> :userId
+          AND ${audienceFilter("MESSAGE", "r.MESSAGE_ID")}
+          AND NOT EXISTS (
+            SELECT 1 FROM MESSAGE_DELETE md
+            WHERE md.MESSAGE_ID = r.MESSAGE_ID AND md.USER_ID = :userId
+          )
+        ORDER BY r.CREATED_AT DESC, r.REACTION_ID DESC
+        FETCH FIRST 1 ROW ONLY
+      ) lr
+      OUTER APPLY (
         SELECT peer.USER_ID FROM CHAT_MEMBER peer
         WHERE peer.CHAT_ID = c.CHAT_ID AND peer.USER_ID <> :userId AND c.CHAT_TYPE = 'DIRECT'
         ORDER BY peer.USER_ID
@@ -286,7 +315,10 @@ export async function handleGetUserChats(req, res) {
     `;
     const order =
       "NVL(LAST_MESSAGE_SENT_AT, CREATED_AT) DESC, LAST_MESSAGE_ID DESC NULLS LAST, CHAT_ID DESC";
-    const filtered = `SELECT * FROM eligible ${category === "unread" ? "WHERE UNREAD_COUNT > 0" : ""}`;
+    const unreadReactionFilter = `LAST_REACTION_EMOJI IS NOT NULL
+      AND LAST_REACTION_AT > LAST_MESSAGE_SENT_AT
+      AND (LAST_REACTION_SEEN_AT IS NULL OR LAST_REACTION_AT > LAST_REACTION_SEEN_AT)`;
+    const filtered = `SELECT * FROM eligible ${category === "unread" ? `WHERE UNREAD_COUNT > 0 OR (${unreadReactionFilter})` : ""}`;
     // encrypted previews still need application-side matching
     const sql = `WITH eligible AS (${eligibleSql}), filtered AS (${filtered})
       ${
@@ -353,6 +385,56 @@ export async function handleGetUserChats(req, res) {
         if (matchedIndex < offset || pagedChats.length === limit) continue;
       }
 
+      const reactionText = row.REACTION_MESSAGE_TEXT
+        ? decodeChatMessageText(row.REACTION_MESSAGE_TEXT)
+        : "";
+      const reactionType = String(row.REACTION_MESSAGE_TYPE || "").toUpperCase();
+      const reactionSnippet = String(reactionText || "").trim();
+      const reactionLabel =
+        reactionSnippet ||
+        (reactionType === "IMAGE"
+          ? "Photo"
+          : reactionType === "VIDEO"
+            ? "Video"
+            : reactionType === "AUDIO"
+              ? "Voice message"
+              : reactionType === "DOCUMENT"
+                ? "Document"
+                : "Message");
+      const reactionUserName =
+        row.REACTION_USER_NAME || row.REACTION_USERNAME || "Someone";
+      const lastReactionTime = row.LAST_REACTION_AT
+        ? new Date(row.LAST_REACTION_AT).getTime()
+        : 0;
+      const lastMessageTimeForReaction = row.LAST_MESSAGE_SENT_AT
+        ? new Date(row.LAST_MESSAGE_SENT_AT).getTime()
+        : 0;
+      const lastReactionSeenTime = row.LAST_REACTION_SEEN_AT
+        ? new Date(row.LAST_REACTION_SEEN_AT).getTime()
+        : 0;
+      const hasNewerReaction =
+        Boolean(row.LAST_REACTION_EMOJI) &&
+        lastReactionTime > lastMessageTimeForReaction;
+      const hasUnreadReaction =
+        hasNewerReaction && lastReactionTime > lastReactionSeenTime;
+      const lastReaction = row.LAST_REACTION_EMOJI
+        ? {
+            emoji: row.LAST_REACTION_EMOJI,
+            userId: row.REACTION_USER_ID ?? null,
+            userName: reactionUserName,
+            messageId: row.REACTION_MESSAGE_ID ?? null,
+            preview:
+              reactionUserName +
+              " reacted " +
+              row.LAST_REACTION_EMOJI +
+              ' to: "' +
+              reactionLabel +
+              '"',
+            createdAt: row.LAST_REACTION_AT || null,
+          }
+        : null;
+      const lastReactionPreview = lastReaction ? lastReaction.preview : null;
+
       const isOtherOnline =
         row.OTHER_IS_ONLINE === "Y" ||
         row.OTHER_IS_ONLINE === 1 ||
@@ -388,6 +470,18 @@ export async function handleGetUserChats(req, res) {
         wallpaper: row.WALLPAPER || null,
         lastMessage: decryptedLastMessage,
         lastMessageTime: row.LAST_MESSAGE_SENT_AT || row.CREATED_AT,
+        lastReaction,
+        hasNewerReaction,
+        HAS_NEWER_REACTION: hasNewerReaction ? 1 : 0,
+        hasUnreadReaction,
+        HAS_UNREAD_REACTION: hasUnreadReaction ? 1 : 0,
+        LAST_REACTION_EMOJI: row.LAST_REACTION_EMOJI || null,
+        LAST_REACTION_AT: row.LAST_REACTION_AT || null,
+        LAST_REACTION_USER_ID: row.REACTION_USER_ID ?? null,
+        LAST_REACTION_USER_NAME:
+          row.REACTION_USER_NAME || row.REACTION_USERNAME || null,
+        LAST_REACTION_MESSAGE_ID: row.REACTION_MESSAGE_ID ?? null,
+        LAST_REACTION_PREVIEW: lastReactionPreview,
         otherUser: !isGroup
           ? {
               userId: row.OTHER_USER_ID,

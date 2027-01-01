@@ -3,11 +3,6 @@ import { getConnection } from "../config/database.js";
 import { config } from "../config/env.js";
 import { getIO, notifyChatListChanged } from "../socket/socket.js";
 import { markDatabaseError } from "../utils/database-error.js";
-import { insertGroupAnnouncementMessage } from "./info.controller.js";
-import {
-  dispatchGroupNotifications,
-  saveGroupNotifications,
-} from "../services/notification.service.js";
 import {
   checkSoleAdminGuard,
   getMemberPermissions,
@@ -68,8 +63,6 @@ async function editGroup(req, res, chatId, edit) {
       status,
       data,
       removedUserId,
-      chatMessage,
-      notifications,
       activity,
       messagingUpdate,
     } = await edit(connection, options, role, userId, permissions);
@@ -79,17 +72,12 @@ async function editGroup(req, res, chatId, edit) {
     }
     await connection.commit();
 
-    if (chatMessage) {
+    if (activity) {
       try {
-        const room = getIO().to(`chat_${chatId}`);
-        room.emit("receive_message", chatMessage);
-        room.emit("group_profile_updated", { chatId, ...data });
+        getIO().to(`chat_${chatId}`).emit("group_profile_updated", { chatId, ...data });
       } catch (error) {
         console.warn("Group update broadcast failed:", error.message);
       }
-      dispatchGroupNotifications(notifications);
-    }
-    if (activity) {
       emitGroupActivity(chatId, activity);
     }
     if (messagingUpdate) {
@@ -236,27 +224,18 @@ export async function updateGroupProfile(req, res, chatId) {
       if (!changes.length) {
         return { status: 200, data: fields, messagingUpdate };
       }
-      const messageText = `Updated the group ${changes.join(" and ")}.`;
-      const chatMessage = await insertGroupAnnouncementMessage(connection, {
+      const actorName = await getUserDisplayName(connection, userId, options);
+      const activityText = `${actorName} updated the group ${changes.join(" and ")}.`;
+      const activity = await insertGroupActivity(connection, {
         chatId,
         senderId: userId,
-        messageText,
-        type: "TEXT",
-      });
-      const senderName =
-        chatMessage.SENDER_FULL_NAME ||
-        chatMessage.SENDER_USERNAME ||
-        "A group admin";
-      const notifications = await saveGroupNotifications(connection, {
-        chatId,
-        type: "GROUP_UPDATE",
-        body: `${senderName} ${messageText.toLowerCase()}`,
+        text: activityText,
+        excludeUserId: userId,
       });
       return {
         status: 200,
         data: fields,
-        chatMessage,
-        notifications,
+        activity,
         messagingUpdate,
       };
     },

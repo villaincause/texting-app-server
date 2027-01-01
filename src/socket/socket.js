@@ -307,6 +307,14 @@ export const initializeSocket = (server) => {
           userId,
           throughId,
         });
+        // clear reaction unread state even when no messages were pending
+        const reactionSeen = await connection.execute(
+          `UPDATE CHAT_MEMBER
+           SET LAST_REACTION_SEEN_AT = CURRENT_TIMESTAMP
+           WHERE CHAT_ID = :chatId AND USER_ID = :userId AND LEFT_AT IS NULL`,
+          { chatId, userId },
+          { autoCommit: true },
+        );
         if (messageIds.length > 0) {
           io.to(`chat_${chatId}`).emit("message_status", {
             chatId,
@@ -314,6 +322,8 @@ export const initializeSocket = (server) => {
             userId,
             status: "SEEN",
           });
+        }
+        if (messageIds.length > 0 || reactionSeen.rowsAffected > 0) {
           await notifyChatListChanged(connection, chatId);
         }
       } catch (error) {

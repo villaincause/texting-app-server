@@ -212,26 +212,83 @@ export async function insertGroupAnnouncementMessage(
 
 export async function handleGetNotices(req, res, chatId) {
   const userId = req.user?.userId || req.userId;
+  const parsedUrl = new URL(
+    req.url,
+    `http://${req.headers.host || "localhost"}`,
+  );
+  const rawLimit = parsedUrl.searchParams.get("limit");
+  const rawOffset = parsedUrl.searchParams.get("offset");
+  const rawItemId = parsedUrl.searchParams.get("itemId");
+
+  const hasPagination = rawLimit !== null || rawOffset !== null;
+  const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 5;
+  const limit = Number.isFinite(parsedLimit)
+    ? Math.min(Math.max(parsedLimit, 1), 50)
+    : 5;
+  const parsedOffset = rawOffset !== null ? Number.parseInt(rawOffset, 10) : 0;
+  const offset = Number.isFinite(parsedOffset) ? Math.max(parsedOffset, 0) : 0;
+  const itemId =
+    rawItemId && /^\d+$/.test(rawItemId.trim())
+      ? Number(rawItemId.trim())
+      : null;
+
   let connection;
   try {
     connection = await getConnection();
-    const sql = `
-      SELECT n.NOTICE_ID, n.CHAT_ID, n.TITLE, n.CONTENT, n.CREATED_AT, u.FULL_NAME AS CREATED_BY_NAME,
-             na.ATTACHMENT_ID, na.FILE_NAME, na.FILE_PATH, na.FILE_TYPE, na.FILE_SIZE
-      FROM NOTICE n
-      JOIN USERS u ON n.CREATED_BY = u.USER_ID
-      LEFT JOIN NOTICE_ATTACHMENT na ON n.NOTICE_ID = na.NOTICE_ID
+    const baseWhere = `
       WHERE n.CHAT_ID = :chatId
         AND ${audienceFilter("NOTICE", "n.NOTICE_ID")}
         AND EXISTS (SELECT 1 FROM CHAT_MEMBER cm WHERE cm.CHAT_ID = n.CHAT_ID
           AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL)
-      ORDER BY n.CREATED_AT DESC
+        ${itemId !== null ? "AND n.NOTICE_ID = :itemId" : ""}
     `;
-    const result = await connection.execute(
-      sql,
-      { chatId, userId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT },
-    );
+    const baseBinds =
+      itemId !== null ? { chatId, userId, itemId } : { chatId, userId };
+
+    let total = null;
+    if (hasPagination && itemId === null) {
+      const countRes = await connection.execute(
+        `SELECT COUNT(*) AS TOTAL FROM NOTICE n ${baseWhere}`,
+        baseBinds,
+        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+      );
+      total = Number(countRes.rows[0]?.TOTAL || 0);
+    }
+
+    const sql =
+      hasPagination && itemId === null
+        ? `
+          SELECT pn.NOTICE_ID, pn.CHAT_ID, pn.TITLE, pn.CONTENT, pn.CREATED_AT, pn.CREATED_BY_NAME,
+                 na.ATTACHMENT_ID, na.FILE_NAME, na.FILE_PATH, na.FILE_TYPE, na.FILE_SIZE
+          FROM (
+            SELECT n.NOTICE_ID, n.CHAT_ID, n.TITLE, n.CONTENT, n.CREATED_AT, u.FULL_NAME AS CREATED_BY_NAME
+            FROM NOTICE n
+            JOIN USERS u ON n.CREATED_BY = u.USER_ID
+            ${baseWhere}
+            ORDER BY n.CREATED_AT DESC, n.NOTICE_ID DESC
+            OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY
+          ) pn
+          LEFT JOIN NOTICE_ATTACHMENT na ON pn.NOTICE_ID = na.NOTICE_ID
+          ORDER BY pn.CREATED_AT DESC, pn.NOTICE_ID DESC, na.ATTACHMENT_ID ASC
+        `
+        : `
+          SELECT n.NOTICE_ID, n.CHAT_ID, n.TITLE, n.CONTENT, n.CREATED_AT, u.FULL_NAME AS CREATED_BY_NAME,
+                 na.ATTACHMENT_ID, na.FILE_NAME, na.FILE_PATH, na.FILE_TYPE, na.FILE_SIZE
+          FROM NOTICE n
+          JOIN USERS u ON n.CREATED_BY = u.USER_ID
+          LEFT JOIN NOTICE_ATTACHMENT na ON n.NOTICE_ID = na.NOTICE_ID
+          ${baseWhere}
+          ORDER BY n.CREATED_AT DESC, n.NOTICE_ID DESC, na.ATTACHMENT_ID ASC
+        `;
+
+    const queryBinds =
+      hasPagination && itemId === null
+        ? { ...baseBinds, offset, limit }
+        : baseBinds;
+
+    const result = await connection.execute(sql, queryBinds, {
+      outFormat: oracledb.OUT_FORMAT_OBJECT,
+    });
 
     const noticesMap = new Map();
     for (const row of result.rows) {
@@ -257,9 +314,22 @@ export async function handleGetNotices(req, res, chatId) {
       }
     }
 
+    const notices = Array.from(noticesMap.values());
+    const effectiveTotal = total !== null ? total : notices.length;
+    const hasMore =
+      hasPagination && itemId === null
+        ? offset + notices.length < effectiveTotal
+        : false;
+
     res.writeHead(200, { "Content-Type": "application/json" });
     return res.end(
-      JSON.stringify({ notices: Array.from(noticesMap.values()) }),
+      JSON.stringify({
+        notices,
+        total: effectiveTotal,
+        hasMore,
+        limit: hasPagination && itemId === null ? limit : notices.length,
+        offset: hasPagination && itemId === null ? offset : 0,
+      }),
     );
   } catch (err) {
     console.error("Fetch Notices Error:", err);
@@ -802,32 +872,97 @@ async function loadAudienceRoleIdsMap(connection, chatId, assignmentsMap) {
 
 export async function handleGetAssignments(req, res, chatId) {
   const userId = req.user?.userId || req.userId;
+  const parsedUrl = new URL(
+    req.url,
+    `http://${req.headers.host || "localhost"}`,
+  );
+  const rawLimit = parsedUrl.searchParams.get("limit");
+  const rawOffset = parsedUrl.searchParams.get("offset");
+  const rawItemId = parsedUrl.searchParams.get("itemId");
+
+  const hasPagination = rawLimit !== null || rawOffset !== null;
+  const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 5;
+  const limit = Number.isFinite(parsedLimit)
+    ? Math.min(Math.max(parsedLimit, 1), 50)
+    : 5;
+  const parsedOffset = rawOffset !== null ? Number.parseInt(rawOffset, 10) : 0;
+  const offset = Number.isFinite(parsedOffset) ? Math.max(parsedOffset, 0) : 0;
+  const itemId =
+    rawItemId && /^\d+$/.test(rawItemId.trim())
+      ? Number(rawItemId.trim())
+      : null;
+
   let connection;
   try {
     connection = await getConnection();
-    const sql = `
-      SELECT a.ASSIGNMENT_ID, a.CREATED_BY, a.TITLE, a.DESCRIPTION, a.DUE_DATE, a.IS_LOCKED,
-             a.CREATED_AT, a.ALLOW_LATE, a.REQUIRE_SUBMITTER_ID, a.REQUIRE_SECTION,
-             a.REQUIRE_DEPARTMENT, a.SUBMISSION_VISIBILITY,
-             s.SUBMISSION_ID, s.FILE_URL, s.FILE_NAME, s.SUBMITTED_AT, s.NOTE,
-             s.SUBMITTED_IDENTIFIER, s.SUBMITTED_SECTION, s.SUBMITTED_DEPARTMENT,
-             s.STATUS, s.REJECTION_NOTE, s.MESSAGE_ID,
-             aa.ATTACHMENT_ID, aa.FILE_NAME AS ATT_FILE_NAME, aa.FILE_PATH AS ATT_FILE_PATH,
-             aa.FILE_TYPE AS ATT_FILE_TYPE, aa.FILE_SIZE AS ATT_FILE_SIZE
-      FROM ASSIGNMENT a
-      LEFT JOIN ASSIGNMENT_SUBMISSION s ON a.ASSIGNMENT_ID = s.ASSIGNMENT_ID AND s.USER_ID = :userId
-      LEFT JOIN ASSIGNMENT_ATTACHMENT aa ON a.ASSIGNMENT_ID = aa.ASSIGNMENT_ID
+    const baseWhere = `
       WHERE a.CHAT_ID = :chatId
         AND ${audienceFilter("ASSIGNMENT", "a.ASSIGNMENT_ID")}
         AND EXISTS (SELECT 1 FROM CHAT_MEMBER cm WHERE cm.CHAT_ID = a.CHAT_ID
           AND cm.USER_ID = :userId AND cm.LEFT_AT IS NULL)
-      ORDER BY a.CREATED_AT DESC, aa.ATTACHMENT_ID ASC
+        ${itemId !== null ? "AND a.ASSIGNMENT_ID = :itemId" : ""}
     `;
-    const result = await connection.execute(
-      sql,
-      { chatId, userId },
-      { outFormat: oracledb.OUT_FORMAT_OBJECT },
-    );
+    const baseBinds =
+      itemId !== null ? { chatId, userId, itemId } : { chatId, userId };
+
+    let total = null;
+    if (hasPagination && itemId === null) {
+      const countRes = await connection.execute(
+        `SELECT COUNT(*) AS TOTAL FROM ASSIGNMENT a ${baseWhere}`,
+        baseBinds,
+        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+      );
+      total = Number(countRes.rows[0]?.TOTAL || 0);
+    }
+
+    const sql =
+      hasPagination && itemId === null
+        ? `
+          SELECT pa.ASSIGNMENT_ID, pa.CREATED_BY, pa.TITLE, pa.DESCRIPTION, pa.DUE_DATE, pa.IS_LOCKED,
+                 pa.CREATED_AT, pa.ALLOW_LATE, pa.REQUIRE_SUBMITTER_ID, pa.REQUIRE_SECTION,
+                 pa.REQUIRE_DEPARTMENT, pa.SUBMISSION_VISIBILITY,
+                 s.SUBMISSION_ID, s.FILE_URL, s.FILE_NAME, s.SUBMITTED_AT, s.NOTE,
+                 s.SUBMITTED_IDENTIFIER, s.SUBMITTED_SECTION, s.SUBMITTED_DEPARTMENT,
+                 s.STATUS, s.REJECTION_NOTE, s.MESSAGE_ID,
+                 aa.ATTACHMENT_ID, aa.FILE_NAME AS ATT_FILE_NAME, aa.FILE_PATH AS ATT_FILE_PATH,
+                 aa.FILE_TYPE AS ATT_FILE_TYPE, aa.FILE_SIZE AS ATT_FILE_SIZE
+          FROM (
+            SELECT a.ASSIGNMENT_ID, a.CREATED_BY, a.TITLE, a.DESCRIPTION, a.DUE_DATE, a.IS_LOCKED,
+                   a.CREATED_AT, a.ALLOW_LATE, a.REQUIRE_SUBMITTER_ID, a.REQUIRE_SECTION,
+                   a.REQUIRE_DEPARTMENT, a.SUBMISSION_VISIBILITY
+            FROM ASSIGNMENT a
+            ${baseWhere}
+            ORDER BY a.CREATED_AT DESC, a.ASSIGNMENT_ID DESC
+            OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY
+          ) pa
+          LEFT JOIN ASSIGNMENT_SUBMISSION s ON pa.ASSIGNMENT_ID = s.ASSIGNMENT_ID AND s.USER_ID = :userId
+          LEFT JOIN ASSIGNMENT_ATTACHMENT aa ON pa.ASSIGNMENT_ID = aa.ASSIGNMENT_ID
+          ORDER BY pa.CREATED_AT DESC, pa.ASSIGNMENT_ID DESC, aa.ATTACHMENT_ID ASC
+        `
+        : `
+          SELECT a.ASSIGNMENT_ID, a.CREATED_BY, a.TITLE, a.DESCRIPTION, a.DUE_DATE, a.IS_LOCKED,
+                 a.CREATED_AT, a.ALLOW_LATE, a.REQUIRE_SUBMITTER_ID, a.REQUIRE_SECTION,
+                 a.REQUIRE_DEPARTMENT, a.SUBMISSION_VISIBILITY,
+                 s.SUBMISSION_ID, s.FILE_URL, s.FILE_NAME, s.SUBMITTED_AT, s.NOTE,
+                 s.SUBMITTED_IDENTIFIER, s.SUBMITTED_SECTION, s.SUBMITTED_DEPARTMENT,
+                 s.STATUS, s.REJECTION_NOTE, s.MESSAGE_ID,
+                 aa.ATTACHMENT_ID, aa.FILE_NAME AS ATT_FILE_NAME, aa.FILE_PATH AS ATT_FILE_PATH,
+                 aa.FILE_TYPE AS ATT_FILE_TYPE, aa.FILE_SIZE AS ATT_FILE_SIZE
+          FROM ASSIGNMENT a
+          LEFT JOIN ASSIGNMENT_SUBMISSION s ON a.ASSIGNMENT_ID = s.ASSIGNMENT_ID AND s.USER_ID = :userId
+          LEFT JOIN ASSIGNMENT_ATTACHMENT aa ON a.ASSIGNMENT_ID = aa.ASSIGNMENT_ID
+          ${baseWhere}
+          ORDER BY a.CREATED_AT DESC, a.ASSIGNMENT_ID DESC, aa.ATTACHMENT_ID ASC
+        `;
+
+    const queryBinds =
+      hasPagination && itemId === null
+        ? { ...baseBinds, offset, limit }
+        : baseBinds;
+
+    const result = await connection.execute(sql, queryBinds, {
+      outFormat: oracledb.OUT_FORMAT_OBJECT,
+    });
 
     const assignmentsMap = new Map();
     for (const row of result.rows) {
@@ -915,12 +1050,22 @@ export async function handleGetAssignments(req, res, chatId) {
       }
     }
 
+    const assignments = Array.from(assignmentsMap.values());
+    const effectiveTotal = total !== null ? total : assignments.length;
+    const hasMore =
+      hasPagination && itemId === null
+        ? offset + assignments.length < effectiveTotal
+        : false;
     const groupType = await getGroupType(connection, chatId);
     res.writeHead(200, { "Content-Type": "application/json" });
     return res.end(
       JSON.stringify({
-        assignments: Array.from(assignmentsMap.values()),
+        assignments,
         groupType,
+        total: effectiveTotal,
+        hasMore,
+        limit: hasPagination && itemId === null ? limit : assignments.length,
+        offset: hasPagination && itemId === null ? offset : 0,
       }),
     );
   } catch (err) {
@@ -1896,11 +2041,24 @@ export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
     req.url,
     `http://${req.headers.host || "localhost"}`,
   );
-  const rawSearch = (parsedUrl.searchParams.get("q") || "").trim();
+  const rawSearch = (
+    parsedUrl.searchParams.get("q") ??
+    parsedUrl.searchParams.get("search") ??
+    ""
+  ).trim();
   const sortParam = (parsedUrl.searchParams.get("sort") || "latest")
     .trim()
     .toLowerCase();
   const orderDirection = sortParam === "oldest" ? "ASC" : "DESC";
+  const rawLimit = parsedUrl.searchParams.get("limit");
+  const rawOffset = parsedUrl.searchParams.get("offset");
+  const hasPagination = rawLimit !== null || rawOffset !== null;
+  const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 10;
+  const limit = Number.isFinite(parsedLimit)
+    ? Math.min(Math.max(parsedLimit, 1), 50)
+    : 10;
+  const parsedOffset = rawOffset !== null ? Number.parseInt(rawOffset, 10) : 0;
+  const offset = Number.isFinite(parsedOffset) ? Math.max(parsedOffset, 0) : 0;
 
   let connection;
   try {
@@ -1951,6 +2109,20 @@ export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
       )`;
     }
 
+    let total = null;
+    if (hasPagination) {
+      const countRes = await connection.execute(
+        `SELECT COUNT(*) AS TOTAL
+         FROM ASSIGNMENT_SUBMISSION s
+         JOIN USERS u ON s.USER_ID = u.USER_ID
+         WHERE s.ASSIGNMENT_ID = :assignmentId
+           ${searchClause}`,
+        binds,
+        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+      );
+      total = Number(countRes.rows[0]?.TOTAL || 0);
+    }
+
     const sql = `
       SELECT s.SUBMISSION_ID, s.ASSIGNMENT_ID, s.USER_ID AS STUDENT_ID, 
              u.FULL_NAME AS STUDENT_NAME, u.USERNAME AS STUDENT_USERNAME,
@@ -1962,11 +2134,13 @@ export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
       WHERE s.ASSIGNMENT_ID = :assignmentId
         ${searchClause}
       ORDER BY s.SUBMITTED_AT ${orderDirection}, s.SUBMISSION_ID ${orderDirection}
+      ${hasPagination ? "OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY" : ""}
     `;
 
+    const queryBinds = hasPagination ? { ...binds, offset, limit } : binds;
     const result = await connection.execute(
       sql,
-      binds,
+      queryBinds,
       { outFormat: oracledb.OUT_FORMAT_OBJECT },
     );
 
@@ -1993,8 +2167,21 @@ export async function handleGetAssignmentSubmissions(req, res, assignmentId) {
       rejectedAt: row.REJECTED_AT || null,
     }));
 
+    const effectiveTotal = total !== null ? total : submissions.length;
+    const hasMore = hasPagination
+      ? offset + submissions.length < effectiveTotal
+      : false;
+
     res.writeHead(200, { "Content-Type": "application/json" });
-    return res.end(JSON.stringify({ submissions }));
+    return res.end(
+      JSON.stringify({
+        submissions,
+        total: effectiveTotal,
+        hasMore,
+        limit: hasPagination ? limit : submissions.length,
+        offset: hasPagination ? offset : 0,
+      }),
+    );
   } catch (err) {
     console.error("Fetch Submissions Error:", err);
     markDatabaseError(res, err);

@@ -6,6 +6,7 @@ import {
   handleToggleStarMessage,
   handleDeleteMessage,
 } from "../controllers/message.controller.js";
+import { handleToggleMessageReaction } from "../controllers/reaction.controller.js";
 
 // routes message requests to their handlers
 export async function handleMessageRoutes(req, res) {
@@ -33,6 +34,15 @@ export async function handleMessageRoutes(req, res) {
   const starMatch = pathname.match(/^\/api\/messages\/(\d+)\/star\/?$/);
   if (starMatch && req.method === "POST") {
     await handleToggleStarMessage(req, res, starMatch[1]);
+    return true;
+  }
+
+  // POST /api/messages/:messageId/reactions - Toggle or change reaction
+  const reactionMatch = pathname.match(
+    /^\/api\/messages\/(\d+)\/reactions\/?$/,
+  );
+  if (reactionMatch && req.method === "POST") {
+    await handleToggleMessageReaction(req, res, reactionMatch[1]);
     return true;
   }
 

@@ -3,6 +3,7 @@ import { handlePhoneChange } from "../controllers/phoneChange.controller.js";
 import {
   handleGetProfile,
   handleUpdateProfile,
+  handleChangePassword,
   handleGetUserById,
   handleBlockUser,
   handleUnblockUser,
@@ -64,6 +65,15 @@ export async function handleUserRoutes(req, res) {
       return true;
     }
     await handlePhoneChange(req, res, pathname.endsWith("/verify"));
+    return true;
+  }
+
+  if (
+    (req.method === "POST" || req.method === "PUT") &&
+    (pathname === "/api/user/profile/password" ||
+      pathname === "/api/user/profile/password/")
+  ) {
+    await handleChangePassword(req, res);
     return true;
   }
 

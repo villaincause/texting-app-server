@@ -734,6 +734,23 @@ export async function handleGetMessages(req, res, chatId) {
         ),
       ]);
 
+      const reactionPlaceholders = messageIds
+        .map((_, index) => ":rid" + index)
+        .join(",");
+      const reactionBinds = {};
+      messageIds.forEach((id, index) => {
+        reactionBinds["rid" + index] = id;
+      });
+      const reactionResult = await connection.execute(
+        "SELECT r.MESSAGE_ID, r.USER_ID, r.REACTION, r.CREATED_AT, " +
+          "u.USERNAME, u.FULL_NAME, u.PROFILE_PICTURE " +
+          "FROM MESSAGE_REACTION r JOIN USERS u ON u.USER_ID = r.USER_ID " +
+          "WHERE r.MESSAGE_ID IN (" + reactionPlaceholders + ") " +
+          "ORDER BY r.CREATED_AT ASC, r.REACTION_ID ASC",
+        reactionBinds,
+        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+      );
+
       const attachmentMap = {};
       attachmentResult.rows.forEach((att) => {
         if (!attachmentMap[att.MESSAGE_ID]) {
@@ -759,7 +776,37 @@ export async function handleGetMessages(req, res, chatId) {
         };
       });
 
+      const reactionMap = {};
+      (reactionResult.rows || []).forEach((r) => {
+        if (!reactionMap[r.MESSAGE_ID]) {
+          reactionMap[r.MESSAGE_ID] = { reactions: [], details: [] };
+        }
+        const row = reactionMap[r.MESSAGE_ID];
+        const detail = {
+          userId: Number(r.USER_ID),
+          username: r.USERNAME || null,
+          fullName: r.FULL_NAME || null,
+          profilePicture: r.PROFILE_PICTURE || null,
+          emoji: r.REACTION,
+        };
+        row.details.push(detail);
+        const group = row.reactions.find((item) => item.emoji === r.REACTION);
+        if (group) {
+          group.count += 1;
+          group.userIds.push(detail.userId);
+        } else {
+          row.reactions.push({
+            emoji: r.REACTION,
+            count: 1,
+            userIds: [detail.userId],
+          });
+        }
+      });
+
       messages.forEach((m) => {
+        const reactionInfo = reactionMap[m.MESSAGE_ID];
+        m.REACTIONS = reactionInfo ? reactionInfo.reactions : [];
+        m.REACTION_DETAILS = reactionInfo ? reactionInfo.details : [];
         const noticeType = getNoticeMessageType(m.MESSAGE_TEXT);
         if (noticeType) m.MESSAGE_TYPE = noticeType;
         decodeMessageContent(m);
